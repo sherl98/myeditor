@@ -110,7 +110,11 @@ SOURCE_FINGERPRINT="$(node "$PROJECT_ROOT/script/release/generate_release_manife
     fi
     npm run build
 )
-./script/swiftpm.sh build --configuration "$CONFIGURATION" --arch arm64 --product MyEditor
+if [[ "$CONFIGURATION" == "release" ]]; then
+    ./script/swiftpm.sh build --configuration release --arch arm64 --product MyEditor -Xswiftc -Osize
+else
+    ./script/swiftpm.sh build --configuration "$CONFIGURATION" --arch arm64 --product MyEditor
+fi
 BINARY_DIRECTORY="$(./script/swiftpm.sh build --configuration "$CONFIGURATION" --arch arm64 --show-bin-path)"
 PRODUCT_ROOT="$PROJECT_ROOT/.cache/products"
 STAGING_ROOT="$PRODUCT_ROOT/staging/$BUILD_IDENTIFIER"
@@ -124,12 +128,13 @@ mkdir -p "$STAGING_ROOT"
 mkdir -p "$STAGING/Contents/MacOS" "$STAGING/Contents/Resources"
 cp "$BINARY_DIRECTORY/MyEditor" "$STAGING/Contents/MacOS/$EXECUTABLE_NAME"
 if [[ "$CONFIGURATION" == "release" ]]; then
-    # Preserve full symbols outside the app before removing local symbols from the deliverable.
+    # The full symbol table stays in the matching dSYM. The standalone
+    # executable needs only its runtime and dynamic-linking information.
     /bin/rm -rf "$DSYM_STAGING_ROOT"
     /bin/rm -f "$DSYM_ARCHIVE_STAGING"
     mkdir -p "$DSYM_STAGING_ROOT"
     /usr/bin/dsymutil "$STAGING/Contents/MacOS/MyEditor" -o "$DSYM_STAGING"
-    /usr/bin/strip -x "$STAGING/Contents/MacOS/MyEditor"
+    /usr/bin/strip "$STAGING/Contents/MacOS/MyEditor"
     BINARY_UUID="$(/usr/bin/dwarfdump --uuid "$STAGING/Contents/MacOS/MyEditor" | /usr/bin/awk 'NR == 1 { print $2 }')"
     DSYM_UUID="$(/usr/bin/dwarfdump --uuid "$DSYM_STAGING" | /usr/bin/awk 'NR == 1 { print $2 }')"
     if [[ -z "$BINARY_UUID" || "$BINARY_UUID" != "$DSYM_UUID" ]]; then
@@ -189,6 +194,11 @@ if [[ "$DROP_CHECKS" == "1" ]]; then
     /usr/libexec/PlistBuddy -c "Add :NRRunDropChecks bool true" "$STAGING/Contents/Info.plist"
 fi
 if [[ "$FEATURE_CHECKS" == "1" ]]; then
+    REPOSITORY_FIXTURES="$STAGING/Contents/Resources/Validation/Repository"
+    mkdir -p "$REPOSITORY_FIXTURES/Resources" "$REPOSITORY_FIXTURES/docs"
+    cp "$PROJECT_ROOT/README.md" "$REPOSITORY_FIXTURES/README.md"
+    cp "$PROJECT_ROOT/Resources/MyEditor.png" "$REPOSITORY_FIXTURES/Resources/MyEditor.png"
+    cp "$PROJECT_ROOT/docs/DEVELOPMENT.md" "$PROJECT_ROOT/docs/ARCHITECTURE.md" "$REPOSITORY_FIXTURES/docs/"
     /usr/libexec/PlistBuddy -c "Add :NRRunFeatureChecks bool true" "$STAGING/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Add :NRFeaturePhase string $FEATURE_PHASE" "$STAGING/Contents/Info.plist"
 fi

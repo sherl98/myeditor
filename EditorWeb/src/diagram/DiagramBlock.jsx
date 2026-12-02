@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useCellValue } from '@mdxeditor/gurx'
 import { readOnly$, useCodeBlockEditorContext } from '@mdxeditor/editor'
+import { imageAccess } from '../markdown/readingImages.js'
 import { SourceEditor } from '../editor/SourceEditor.jsx'
 import { registerSourceRevealer } from '../search/searchPresentation.js'
 import { readContentFontStyle } from '../styles/fontStyles.js'
@@ -205,41 +206,93 @@ function CodeBlock({ code, language, nodeKey }) {
   const readOnly = useCellValue(readOnly$)
   const { setCode, setLanguage, parentEditor, lexicalNode } = useCodeBlockEditorContext()
   const mermaid = (language || '').toLowerCase() === 'mermaid'
+  const block = useRef(null)
+  const languageList = useId()
+  const [copyLabel, setCopyLabel] = useState('复制')
+  const copyTimer = useRef()
+  useEffect(() => () => clearTimeout(copyTimer.current), [])
+  async function copyCode() {
+    try {
+      if (window.webkit?.messageHandlers.imageAccess) {
+        await imageAccess('copyText', { text: code })
+      } else {
+        await navigator.clipboard.writeText(code)
+      }
+    } catch {
+      setCopyLabel('复制失败')
+      return
+    }
+    setCopyLabel('已复制')
+    clearTimeout(copyTimer.current)
+    copyTimer.current = setTimeout(() => setCopyLabel('复制'), 1500)
+  }
   const [expanded, setExpanded] = useState(false)
   const [actualSize, setActualSize] = useState(false)
   useEffect(() => registerSourceRevealer(nodeKey, () => setExpanded(true)), [nodeKey])
   return (
-    <div className={mermaid ? 'diagram-block' : 'code-block'}>
+    <div ref={block} className={mermaid ? 'diagram-block' : 'code-block'}>
       <div className="source-toolbar">
         {readOnly ? (
           <span>{language || '纯文本'}</span>
         ) : (
-          <select
-            aria-label="代码语言"
-            value={language}
-            onChange={(event) => setLanguage(event.target.value)}
-          >
-            {[
-              ...new Set([
-                '',
+          <>
+            <input
+              aria-label="代码语言"
+              list={languageList}
+              value={language || ''}
+              placeholder="纯文本"
+              spellCheck={false}
+              autoCapitalize="off"
+              onChange={(event) => {
+                if (!/[\s`~]/u.test(event.target.value)) setLanguage(event.target.value)
+              }}
+            />
+            <datalist id={languageList}>
+              {[
                 'mermaid',
                 'js',
                 'ts',
-                'swift',
-                'python',
                 'json',
-                'css',
                 'html',
-                'bash',
+                'xml',
+                'css',
                 'markdown',
-                language,
-              ]),
-            ].map((value) => (
-              <option key={value} value={value}>
-                {value || '纯文本'}
-              </option>
-            ))}
-          </select>
+                'python',
+                'swift',
+                'bash',
+                'rust',
+                'go',
+                'yaml',
+                'sql',
+                'c',
+                'cpp',
+              ].map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+          </>
+        )}
+        {(!mermaid || expanded) && (
+          <button
+            type="button"
+            aria-label="复制代码"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={copyCode}
+          >
+            {copyLabel}
+          </button>
+        )}
+        {mermaid && readOnly && (
+          <button
+            type="button"
+            onClick={() =>
+              block.current
+                ?.querySelector('.diagram-preview svg')
+                ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+            }
+          >
+            放大查看
+          </button>
         )}
         {mermaid && (
           <button
@@ -269,6 +322,7 @@ function CodeBlock({ code, language, nodeKey }) {
       {(!mermaid || expanded) && (
         <SourceEditor
           value={code}
+          language={language}
           onChange={setCode}
           readOnly={readOnly}
           nodeKey={nodeKey}

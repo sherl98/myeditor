@@ -54,13 +54,78 @@ export function needsRawParagraph(node) {
   )
 }
 
-// Inline math, wiki links and footnote references without a definition stay
-// literal inside otherwise rendered text: they become `rawInline` nodes.
-const INLINE_RAW = /\$[^\s$\d][^$\n]*\$|\[\[[^\n]+?\]\]|\[\^[^\]\n]+\]/g
+// Parse inline math before Markdown consumes TeX backslashes and underscores.
+const inlineMath = {
+  tokenize(effects, ok, nok) {
+    let previous
+    return (code) => {
+      effects.enter('readerInlineMath')
+      effects.consume(code)
+      return first
+    }
+    function first(code) {
+      if (code == null || code <= 32 || code === 36) return nok(code)
+      return body(code)
+    }
+    function body(code) {
+      if (code == null || code < 0 || (code === 96 && previous !== 92)) return nok(code)
+      if (code === 36 && previous !== 92) {
+        if (previous <= 32) return nok(code)
+        effects.consume(code)
+        effects.exit('readerInlineMath')
+        return (next) => (next >= 48 && next <= 57 ? nok(next) : ok(next))
+      }
+      effects.consume(code)
+      previous = previous === 92 && code === 92 ? 0 : code
+      return body
+    }
+  },
+}
+const INLINE_RAW = /\[\[[^\n]+?\]\]|\[\^[^\]\n]+\]/g
+
+// Paired inline HTML is split by CommonMark into opening tag, children and
+// closing tag. Keep the exact source together so the preview can render it.
+function joinInlineHTML(node) {
+  const raw = node.data?.originalMarkdown
+  if (!raw || !node.children?.some((child) => child.type === 'html')) return
+  const children = []
+  for (let i = 0; i < node.children.length; i++) {
+    const start = node.children[i]
+    const tag =
+      start.type === 'html' &&
+      /^<([a-z][\w-]*)(?:\s[^>]*)?>$/i.exec(start.value)?.[1]?.toLowerCase()
+    if (tag && !['img', 'br', 'hr', 'source'].includes(tag)) {
+      let depth = 1
+      for (let j = i + 1; j < node.children.length; j++) {
+        const part = node.children[j]
+        if (part.type !== 'html') continue
+        const token = /^<(\/?)([a-z][\w-]*)(?:\s[^>]*)?>$/i.exec(part.value)
+        if (token?.[2].toLowerCase() !== tag) continue
+        depth += token[1] ? -1 : 1
+        if (depth) continue
+        children.push({
+          type: 'html',
+          value: raw.slice(
+            start.position.start.offset - node.position.start.offset,
+            part.position.end.offset - node.position.start.offset,
+          ),
+          position: { start: start.position.start, end: part.position.end },
+        })
+        i = j
+        break
+      }
+      if (children.at(-1)?.position?.start === start.position.start) continue
+    }
+    children.push(start)
+  }
+  node.children = children
+}
+
 function splitInlineRaw(root) {
   function visit(node) {
     if (!node.children) return
     if (node.type === 'code' || node.type === 'html') return
+    joinInlineHTML(node)
     const children = []
     for (const child of node.children) {
       if (child.type !== 'text' || !INLINE_RAW.test(child.value)) {
@@ -91,7 +156,15 @@ export function hasMixedTaskItems(node) {
 
 // Retain the original token text for syntax that the rich editor cannot interpret.
 const preservingMarkdown = {
+  enter: {
+    readerInlineMath(token) {
+      this.enter({ type: 'rawInline', value: this.sliceSerialize(token) }, token)
+    },
+  },
   exit: {
+    readerInlineMath(token) {
+      this.exit(token)
+    },
     paragraph: closeParagraphWithSource,
     definition: closeWithSource,
     listOrdered: closeWithSource,
@@ -101,7 +174,7 @@ const preservingMarkdown = {
 }
 
 export const markdownOptions = {
-  extensions: [gfm(), frontmatter(['yaml', 'toml'])],
+  extensions: [gfm(), frontmatter(['yaml', 'toml']), { text: { 36: inlineMath } }],
   mdastExtensions: [
     gfmMdastExtensions,
     frontmatterFromMarkdown(['yaml', 'toml']),
@@ -284,7 +357,18 @@ export function primaryHeadings(headings) {
 }
 
 export function imagePreviewURL(source) {
-  if (/^(https?:|data:|blob:|myeditor-resource:)/i.test(source)) return source
-  if (/^[a-z][a-z\d+.-]*:/i.test(source) && !source.startsWith('file:')) return ''
+  if (typeof source !== 'string' || !source.trim()) return ''
+  source = source.trim()
+  if (/^https?:/i.test(source)) {
+    try {
+      return new URL(source).href
+    } catch {
+      return ''
+    }
+  }
+  if (/^data:image\/(?:png|gif|jpeg|webp|avif|bmp|svg\+xml|x-icon|tiff|heic)[;,]/i.test(source))
+    return source
+  if (/^blob:/i.test(source)) return source
+  if (/^[a-z][a-z\d+.-]*:|^[/\\]/i.test(source)) return ''
   return `myeditor-resource://document/image?path=${encodeURIComponent(source)}`
 }

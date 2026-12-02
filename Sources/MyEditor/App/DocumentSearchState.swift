@@ -3,10 +3,8 @@ import Observation
 
 @Observable @MainActor
 final class DocumentSearchState {
-    enum Mode { case find, replace }
     var query = ""
     var replacement = ""
-    var mode: Mode = .find
     var showsReplacement = false
     var count = 0
     var current = 0
@@ -20,6 +18,7 @@ final class DocumentSearchState {
     private(set) var resultSequence: UInt64 = 0
 
     var counter: String { query.isEmpty ? "" : "\(current)/\(count)" }
+    var showsNavigation: Bool { !query.isEmpty && count >= 2 }
     var canReplace: Bool { count > 0 && !isSearching && !isReplacing }
 
     func nextRequest() -> Int {
@@ -47,7 +46,6 @@ final class DocumentSearchState {
         resultSequence = 0
         query = ""
         replacement = ""
-        mode = .find
         showsReplacement = false
         count = 0
         current = 0

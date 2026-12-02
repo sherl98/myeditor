@@ -25,7 +25,7 @@ struct ReaderView: View {
                 // The rail lives in the page gutter; it must not shift the page's center.
                 if !session.primaryHeadings.isEmpty {
                     ChapterRail(session: session, application: application)
-                        .frame(width: 58).padding(.vertical, 28).zIndex(1)
+                        .padding(.vertical, 28).zIndex(1)
                 }
             }
             Divider()
@@ -40,7 +40,16 @@ struct ReaderView: View {
                 .buttonStyle(.borderless)
                 .help(session.url?.path ?? "保存后将自动保存后续修改")
                 .disabled(session.isUntitled || session.isRenaming || session.isClosed)
-                Spacer()
+                if session.isSaving || session.hasConflict || session.issue != nil
+                    || session.editorNotice != nil
+                    || (!session.isUntitled && session.hasUnsavedChanges)
+                {
+                    Text(session.statusText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(session.statusText)
+                }
+                Spacer(minLength: 0)
                 Picker(
                     "显示样式",
                     selection: Binding(
@@ -54,12 +63,12 @@ struct ReaderView: View {
                 .pickerStyle(.segmented)
                 .controlSize(.mini)
                 .labelsHidden()
-                .fixedSize()
+                .fixedSize().layoutPriority(1)
                 .disabled(!session.editorReady || session.isClosing || session.isComposing)
                 .help("切换 Markdown 源码预览与渲染视图")
                 .accessibilityLabel("显示样式")
                 Divider().frame(height: 12).padding(.horizontal, 4)
-                FontSizeMenu(application: application)
+                FontSizeMenu(application: application).fixedSize().layoutPriority(1)
             }
             .font(.caption).foregroundStyle(.secondary)
             .padding(.horizontal, 18).padding(.vertical, 7)

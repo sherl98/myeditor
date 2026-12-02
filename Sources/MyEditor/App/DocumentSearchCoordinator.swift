@@ -20,7 +20,6 @@ import ManuscriptCore
     func focus(replace: Bool = false) {
         guard let session = application.activeSession else { return }
         let state = state(for: session)
-        state.mode = replace ? .replace : .find
         state.showsReplacement = replace
         state.focusRequest += 1
     }
@@ -88,7 +87,7 @@ import ManuscriptCore
     func replace(_ session: DocumentSession, all: Bool) {
         let state = state(for: session)
         guard state.canReplace, session.editorReady, !session.isClosing, !session.isRenaming,
-            !session.showsSource
+            !session.showsSource || session.isEditing
         else {
             return
         }

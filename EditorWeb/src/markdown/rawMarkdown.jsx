@@ -1,4 +1,6 @@
-import React from 'react'
+import React, { useSyncExternalStore } from 'react'
+import { ReadingRaw } from './readingRaw.jsx'
+import { sourceMatches, subscribeSourceMatches } from '../search/searchPresentation.js'
 import { DecoratorNode, $getNodeByKey, $getState, $setState, createState } from 'lexical'
 import { useCellValue } from '@mdxeditor/gurx'
 import {
@@ -23,6 +25,7 @@ const FRONT_MATTER = /^(---|\+\+\+)\n([\s\S]*?)\n\1$/
 
 function RawBlock({ editor, nodeKey, value, inline }) {
   const readOnly = useCellValue(readOnly$)
+  const searched = useSyncExternalStore(subscribeSourceMatches, () => sourceMatches.has(nodeKey))
   const frontMatter = !inline && FRONT_MATTER.exec(value)
   if (frontMatter && readOnly) {
     const fields = frontMatter[2].split('\n').filter((line) => /^[^\s#-][^:]*:/.test(line)).length
@@ -33,7 +36,7 @@ function RawBlock({ editor, nodeKey, value, inline }) {
       </details>
     )
   }
-  return (
+  const source = (
     <SourceEditor
       value={value}
       readOnly={readOnly}
@@ -47,6 +50,11 @@ function RawBlock({ editor, nodeKey, value, inline }) {
         })
       }}
     />
+  )
+  return readOnly && !searched ? (
+    <ReadingRaw value={value} inline={inline} source={source} />
+  ) : (
+    source
   )
 }
 

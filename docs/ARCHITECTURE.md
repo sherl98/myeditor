@@ -18,7 +18,7 @@
 
 编辑器页面由 `EditorResourceHandler` 以 `myeditor-app://editor/` 提供，只读取应用包内 `Resources/EditorWeb` 下的文件，拒绝路径穿越；WebKit 不获得文件系统访问权。页面 CSP 为 `script-src 'self'`。
 
-Vite 保留动态导入的分块：首屏只加载主脚本与样式（约 1.36 MB），Mermaid 及各类图表只在文档出现图表时加载。本地图片仍由 `myeditor-resource:` 在后台读取。网络图片默认不请求：页面显示占位图并告知原生，用户可在文档顶部加载，或在设置中打开“自动加载网络图片”。
+Vite 将 Mermaid、代码语言和公式排版模块按需载入。公式复用 Mermaid 已有的 KaTeX，使用 WebKit 原生 MathML 排版。正文与 HTML 预览共用图片策略。本地图片由 `myeditor-resource:` 在当前文档目录内读取并验证格式。用户可以点击占位图放行一个地址、在文档顶部加载整篇图片，或在设置中打开“自动加载网络图片”。页面 CSP 禁止直接请求远程图片，由原生资源处理器在授权后读取。
 
 ## 正文同步与保真
 

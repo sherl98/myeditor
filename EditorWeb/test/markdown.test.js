@@ -98,3 +98,25 @@ test('first duplicate reference definition wins for links and images', () => {
     assert.equal(link.title, 'first title')
   }
 })
+
+test('inline TeX keeps equation delimiters, accents, escaped currency and Markdown code distinct', () => {
+  const paragraph = String.raw`公式 $2x_1 + \frac{a}{b}$，价格 \$5 和 $10 美元，代码 ` + '`$x$`'
+  const nodes = parseMarkdown(paragraph).children[0].children
+  assert.deepEqual(
+    nodes.filter((node) => node.type === 'rawInline').map((node) => node.value),
+    [String.raw`$2x_1 + \frac{a}{b}$`],
+  )
+  assert.equal(nodes.at(-1).type, 'inlineCode')
+})
+
+test('balanced inline HTML retains its original source inside a mixed paragraph', () => {
+  const nodes = parseMarkdown('按 <kbd>⌘<b>F</b></kbd> 查找。').children[0].children
+  assert.deepEqual(
+    nodes.map((node) => [node.type, node.value]),
+    [
+      ['text', '按 '],
+      ['html', '<kbd>⌘<b>F</b></kbd>'],
+      ['text', ' 查找。'],
+    ],
+  )
+})

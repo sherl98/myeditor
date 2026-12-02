@@ -10,6 +10,8 @@ import WebKit
     func redo() async
     func setAppearance(_ appearance: String, resolvedDark: Bool) async -> Bool
     func navigate(to id: String)
+    func navigate(fragment: String)
+    func navigateHistory(forward: Bool)
     func focusDocument()
     func recover()
     func search(query: String, requestID: Int, direction: Int?)
@@ -82,16 +84,19 @@ struct MarkdownWebEditor: NSViewRepresentable {
     let session: DocumentSession
     let application: ApplicationController
     let configuration: MarkdownEditorConfiguration
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeCoordinator() -> Coordinator {
         Coordinator(session: session, application: application, configuration: configuration)
     }
     func makeNSView(context: Context) -> MarkdownWKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(context.coordinator, name: "myEditor")
+        configuration.userContentController.add(
+            WeakScriptMessageHandler(context.coordinator), name: "myEditor")
+        let images = DocumentImageHandler(session: session, application: application)
+        configuration.userContentController.addScriptMessageHandler(
+            images, contentWorld: .page, name: "imageAccess")
         configuration.setURLSchemeHandler(
-            DocumentImageHandler(session: session),
+            images,
             forURLScheme: "myeditor-resource")
         configuration.setURLSchemeHandler(
             EditorResourceHandler(), forURLScheme: EditorResourceHandler.scheme)
@@ -114,11 +119,13 @@ struct MarkdownWebEditor: NSViewRepresentable {
         return webView
     }
     func updateNSView(_ view: MarkdownWKWebView, context: Context) {
-        context.coordinator.update(reduceMotion: reduceMotion, configuration: configuration)
+        context.coordinator.update(configuration: configuration)
     }
     static func dismantleNSView(_ view: MarkdownWKWebView, coordinator: Coordinator) {
         coordinator.detach()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "myEditor")
+        view.configuration.userContentController.removeScriptMessageHandler(
+            forName: "imageAccess", contentWorld: .page)
         view.navigationDelegate = nil
     }
 
@@ -133,9 +140,6 @@ struct MarkdownWebEditor: NSViewRepresentable {
         private var loadedRevision: UInt64?
         private var configuration: MarkdownEditorConfiguration
         private var appliedConfiguration: MarkdownEditorConfiguration?
-        private var reduceMotion = false
-        private var wheelMonitor: Any?
-        static var activeWheelMonitors = 0
 
         init(
             session: DocumentSession, application: ApplicationController,
@@ -151,15 +155,12 @@ struct MarkdownWebEditor: NSViewRepresentable {
             }
         }
         func detach() {
-            removeWheelMonitor()
             application.unregisterEditor(for: session)
             session.setEditorReady(false)
             session.prepareForExternalReload = nil
         }
-        func update(reduceMotion: Bool, configuration: MarkdownEditorConfiguration) {
-            self.reduceMotion = reduceMotion
+        func update(configuration: MarkdownEditorConfiguration) {
             self.configuration = configuration
-            updateWheelMonitor()
             guard ready else { return }
             if loadedRevision != session.documentRevision {
                 loadDocument()
@@ -176,6 +177,7 @@ struct MarkdownWebEditor: NSViewRepresentable {
             guard let webView else { return }
             var options = configuration.webOptions
             options["source"] = session.source
+            if let endings = session.editorLineEndings { options["lineEndings"] = endings }
             options["sessionID"] = session.id.uuidString
             options["revision"] = session.documentRevision
             options["preserveScroll"] = loadedRevision != nil
@@ -212,8 +214,9 @@ struct MarkdownWebEditor: NSViewRepresentable {
             switch type {
             case "loaded":
                 session.setEditorReady(true)
-                update(reduceMotion: reduceMotion, configuration: configuration)
+                update(configuration: configuration)
                 application.searching.search(session)
+                application.revealPendingFragment(session)
                 if session.isUntitled, session.isEditing, application.activeDocumentID == session.id
                 {
                     focusDocument()
@@ -234,6 +237,13 @@ struct MarkdownWebEditor: NSViewRepresentable {
                 {
                     session.updateOutline(headings, revision: session.documentRevision)
                 }
+            case "openLink":
+                if let href = body["href"] as? String {
+                    application.openDocumentLink(href, from: session)
+                }
+            case "navigationHistory":
+                session.canNavigateBack = body["canBack"] as? Bool == true
+                session.canNavigateForward = body["canForward"] as? Bool == true
             case "activeHeading": session.observeHeading(body["id"] as? String)
             case "history":
                 session.updateHistory(
@@ -261,7 +271,9 @@ struct MarkdownWebEditor: NSViewRepresentable {
                 let revision = body["revision"] as? NSNumber
             else { return }
             session.receiveEditorSource(
-                source, sequence: sequence.uint64Value, revision: revision.uint64Value)
+                source, sequence: sequence.uint64Value, revision: revision.uint64Value,
+                sourceEdited: body["sourceEdited"] as? Bool == true,
+                lineEndings: body["lineEndings"] as? String)
         }
         func flush(commitComposition: Bool) async -> Bool {
             guard !session.editorRecoveryRequired else { return false }
@@ -340,6 +352,18 @@ struct MarkdownWebEditor: NSViewRepresentable {
             webView?.callAsyncJavaScript(
                 "window.MyEditor.navigate(id)", arguments: ["id": id], in: nil, in: .page,
                 completionHandler: nil)
+        }
+        func navigate(fragment: String) {
+            guard session.editorReady else { return }
+            webView?.callAsyncJavaScript(
+                "window.MyEditor.navigateFragment(fragment)", arguments: ["fragment": fragment],
+                in: nil, in: .page, completionHandler: nil)
+        }
+        func navigateHistory(forward: Bool) {
+            guard session.editorReady else { return }
+            webView?.callAsyncJavaScript(
+                "window.MyEditor.navigateHistory(forward)", arguments: ["forward": forward],
+                in: nil, in: .page, completionHandler: nil)
         }
         func search(query: String, requestID: Int, direction: Int?) {
             guard session.editorReady, !session.isClosed else { return }
@@ -446,57 +470,27 @@ struct MarkdownWebEditor: NSViewRepresentable {
             decisionHandler(.cancel)
         }
 
-        private func updateWheelMonitor() {
-            let needed =
-                application.activeDocumentID == session.id && !session.isEditing
-                && !session.isClosing && !reduceMotion
-            if !needed {
-                removeWheelMonitor()
-                return
-            }
-            guard wheelMonitor == nil else { return }
-            wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) {
-                [weak self] event in
-                let consumed = MainActor.assumeIsolated {
-                    guard let self else { return false }
-                    return self.filterWheel(event) == nil
-                }
-                return consumed ? nil : event
-            }
-            if wheelMonitor != nil { Self.activeWheelMonitors += 1 }
-        }
-        private func removeWheelMonitor() {
-            guard let wheelMonitor else { return }
-            NSEvent.removeMonitor(wheelMonitor)
-            self.wheelMonitor = nil
-            Self.activeWheelMonitors -= 1
-        }
-        private func filterWheel(_ event: NSEvent) -> NSEvent? {
-            guard let webView, webView.window === event.window, event.window?.isKeyWindow == true,
-                NSApp.isActive, session.editorReady, !session.isEditing,
-                webView.bounds.contains(webView.convert(event.locationInWindow, from: nil))
-            else { return event }
-            guard !event.hasPreciseScrollingDeltas, event.phase.isEmpty,
-                event.momentumPhase.isEmpty,
-                event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-                event.scrollingDeltaX == 0, event.scrollingDeltaY != 0,
-                !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            else {
-                webView.evaluateJavaScript("window.MyEditor.cancelWheel()", completionHandler: nil)
-                return event
-            }
-            webView.callAsyncJavaScript(
-                "window.MyEditor.addWheelDelta(delta)",
-                arguments: ["delta": -event.scrollingDeltaY * 20], in: nil, in: .page,
-                completionHandler: nil)
-            return nil
-        }
-
     }
 }
 
 /// Keep Markdown-file drops routed to document opening, including over editable content.
 final class MarkdownWKWebView: WKWebView {
+    private var discreteWheel = false
+    override func scrollWheel(with event: NSEvent) {
+        // WebKit exposes pixel deltas for both devices. Send only device-kind
+        // transitions; the event itself always goes through normal hit testing.
+        let discrete =
+            !event.hasPreciseScrollingDeltas && event.phase.isEmpty
+            && event.momentumPhase.isEmpty
+        if discrete != discreteWheel {
+            discreteWheel = discrete
+            evaluateJavaScript(
+                "window.myEditorDiscreteWheel = " + (discrete ? "true" : "false"),
+                completionHandler: nil)
+        }
+        super.scrollWheel(with: event)
+    }
+
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
         if !NativeFileDrop.urls(from: sender.draggingPasteboard).isEmpty {
             ApplicationController.shared.isFileDropTargeted = true
@@ -528,50 +522,12 @@ final class MarkdownWKWebView: WKWebView {
     }
 }
 
-@MainActor private final class DocumentImageHandler: NSObject, WKURLSchemeHandler {
-    private weak var session: DocumentSession?
-    private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    init(session: DocumentSession) { self.session = session }
-    func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
-        let id = ObjectIdentifier(urlSchemeTask)
-        tasks[id]?.cancel()
-        let directory = session?.url?.deletingLastPathComponent()
-        tasks[id] = Task { [weak self] in
-            defer { self?.tasks.removeValue(forKey: id) }
-            do {
-                guard let directory, let requestURL = urlSchemeTask.request.url,
-                    let reference = URLComponents(url: requestURL, resolvingAgainstBaseURL: false)?
-                        .queryItems?.first(where: { $0.name == "path" })?.value,
-                    let url = URL(string: reference, relativeTo: directory)?.absoluteURL,
-                    url.isFileURL
-                else { throw CocoaError(.fileReadInvalidFileName) }
-                let read = Task.detached(priority: .userInitiated) {
-                    try Task.checkCancellation()
-                    let data = try Data(contentsOf: url.standardizedFileURL)
-                    try Task.checkCancellation()
-                    return data
-                }
-                let data = try await withTaskCancellationHandler {
-                    try await read.value
-                } onCancel: {
-                    read.cancel()
-                }
-                try Task.checkCancellation()
-                let type =
-                    UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-                    ?? "application/octet-stream"
-                urlSchemeTask.didReceive(
-                    URLResponse(
-                        url: requestURL, mimeType: type, expectedContentLength: data.count,
-                        textEncodingName: nil))
-                urlSchemeTask.didReceive(data)
-                urlSchemeTask.didFinish()
-            } catch {
-                if !Task.isCancelled { urlSchemeTask.didFailWithError(error) }
-            }
-        }
-    }
-    func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
-        tasks.removeValue(forKey: ObjectIdentifier(urlSchemeTask))?.cancel()
+@MainActor private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var handler: (any WKScriptMessageHandler)?
+    init(_ handler: any WKScriptMessageHandler) { self.handler = handler }
+    func userContentController(
+        _ controller: WKUserContentController, didReceive message: WKScriptMessage
+    ) {
+        handler?.userContentController(controller, didReceive: message)
     }
 }

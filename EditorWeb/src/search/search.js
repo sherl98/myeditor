@@ -10,7 +10,12 @@ import {
 import { $isTableNode, $isCodeBlockNode } from '@mdxeditor/editor'
 import { runtime, post, postHistory } from '../bridge/engineBridge.js'
 import { literalMatches, replaceRanges, editsForRuns } from './searchText.js'
-import { showSourceMatches, revealSourceMatch, cancelSourceReveal } from './searchPresentation.js'
+import {
+  sourceViews,
+  showSourceMatches,
+  revealSourceMatch,
+  cancelSourceReveal,
+} from './searchPresentation.js'
 
 const state = { query: '', requestID: 0, matches: [], current: -1, sequence: 0 }
 let refreshTimer
@@ -320,7 +325,7 @@ function updateTableCell(table, segment, matches, replacement) {
 }
 
 export async function replace(options) {
-  if (runtime.showsSource) return { ok: false }
+  if (runtime.showsSource && runtime.readOnly) return { ok: false }
   if (!valid(options) || options.requestID !== state.requestID || options.query !== state.query)
     return { ok: false }
   const flushed = await window.MyEditor.flush(false, true)
@@ -337,7 +342,10 @@ export async function replace(options) {
     (match) => match.text !== options.replacement,
   )
   if (!selected.length) return { ok: true, count: 0 }
-  if (runtime.fallback) {
+  if (runtime.showsSource && !runtime.fallback) {
+    if (!sourceViews.get('source-preview')?.replace(runtime.source, selected, options.replacement))
+      return { ok: false }
+  } else if (runtime.fallback) {
     runtime.applyFallback(replaceRanges(runtime.source, selected, options.replacement), true, true)
   } else {
     const grouped = new Map()
@@ -376,9 +384,11 @@ export async function replace(options) {
       },
       { discrete: true, tag: [HISTORY_PUSH_TAG, SKIP_DOM_SELECTION_TAG] },
     )
-    runtime.canUndo = runtime.history.undoStack.length > 0
-    runtime.canRedo = runtime.history.redoStack.length > 0
-    postHistory()
+    if (!runtime.sourceEdited) {
+      runtime.canUndo = runtime.history.undoStack.length > 0
+      runtime.canRedo = runtime.history.redoStack.length > 0
+      postHistory()
+    }
   }
   await Promise.resolve()
   await window.MyEditor.flush(false, true)

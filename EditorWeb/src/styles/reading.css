@@ -1,0 +1,192 @@
+.read-only .document-content img,
+.read-only .diagram-preview {
+  cursor: zoom-in;
+}
+.read-only .document-content img[data-blocked-remote-src] {
+  cursor: pointer;
+  max-width: 100%;
+  height: auto;
+}
+.read-only .reading-table-scroll {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+/* MDXEditor's fixed table layout ignores per-cell minimums. Constrain the
+   table as a whole; ordinary tables retain their existing column widths. */
+.read-only .reading-table-scroll > table {
+  min-width: var(--reading-table-min);
+}
+.read-only .document-content blockquote[data-callout] {
+  --callout-tone: #3677c4;
+  padding: 0.7em 1em;
+  border-inline-start: 3px solid var(--callout-tone);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--callout-tone) 7%, var(--page-bg));
+}
+.read-only .document-content blockquote[data-callout='tip'] {
+  --callout-tone: #318765;
+}
+.read-only .document-content blockquote[data-callout='important'] {
+  --callout-tone: #9463bd;
+}
+.read-only .document-content blockquote[data-callout='warning'] {
+  --callout-tone: #a67b22;
+}
+.read-only .document-content blockquote[data-callout='caution'] {
+  --callout-tone: #bd5152;
+}
+.read-only:not(.search-active) blockquote[data-callout] ::highlight(reader-callout-label),
+.read-only:not(.search-active) blockquote[data-callout]::highlight(reader-callout-label) {
+  color: color-mix(in srgb, var(--callout-tone) 70%, var(--text));
+  background-color: color-mix(in srgb, var(--callout-tone) 16%, var(--page-bg));
+}
+.read-only:not(.search-active) blockquote[data-callout] ::highlight(reader-callout-delimiters),
+.read-only:not(.search-active) blockquote[data-callout]::highlight(reader-callout-delimiters) {
+  color: transparent;
+  background-color: color-mix(in srgb, var(--callout-tone) 16%, var(--page-bg));
+}
+.reading-html {
+  position: relative;
+}
+.reading-html [data-align='center'] {
+  text-align: center;
+}
+.reading-html [data-align='right'] {
+  text-align: right;
+}
+.reading-html [data-align='left'] {
+  text-align: left;
+}
+.reading-html img {
+  max-width: 100%;
+  object-fit: contain;
+  vertical-align: middle;
+}
+.reading-html table {
+  display: block;
+  overflow-x: auto;
+}
+.html-source-toggle {
+  position: absolute;
+  inset: 0 0 auto auto;
+  z-index: 1;
+  opacity: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--secondary);
+  background: var(--page-bg);
+  font: 11px system-ui;
+  padding: 3px 6px;
+}
+span.reading-html .html-source-toggle {
+  inset: auto 0 100% auto;
+  white-space: nowrap;
+}
+.reading-html:hover > .html-source-toggle,
+.reading-html:focus-within > .html-source-toggle {
+  opacity: 1;
+}
+.block-math {
+  display: block;
+  overflow-x: auto;
+  padding-block: 0.75em;
+}
+.reading-math math {
+  font-family: math;
+}
+.footnote-ref button,
+.footnote-definition button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--accent-color);
+  font: inherit;
+  cursor: pointer;
+}
+.footnote-ref {
+  font-size: 0.72em;
+  line-height: 0;
+}
+.footnote-definition {
+  margin-block: 0.6em;
+  color: var(--secondary);
+  font-size: 0.88em;
+}
+.footnote-card {
+  position: fixed;
+  z-index: 10;
+  max-width: min(23rem, calc(100vw - 16px));
+  max-height: 30vh;
+  overflow: auto;
+  padding: 10px 14px;
+  background: var(--page-bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 4px 18px #0002;
+  font: 14px/1.55 var(--content-font-family);
+  white-space: pre-line;
+}
+.reading-lightbox {
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  color: white;
+  overscroll-behavior: contain;
+}
+.reading-lightbox::backdrop {
+  background: rgb(18 18 20 / 88%);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.lightbox-stage {
+  position: absolute;
+  inset: 0 0 44px;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+.lightbox-stage img {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  max-width: none;
+  max-height: none;
+  cursor: grab;
+}
+.lightbox-stage:active img {
+  cursor: grabbing;
+}
+.lightbox-tools {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: #303034eb;
+}
+.lightbox-tools button {
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: white;
+  font: 12px system-ui;
+  cursor: pointer;
+}
+.lightbox-tools button:hover,
+.lightbox-tools button:focus-visible {
+  background: #ffffff26;
+}

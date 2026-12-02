@@ -133,7 +133,7 @@ final class ApplicationController {
         present(store.createDocument(), accessURL: nil)
     }
 
-    func open(_ urls: [URL]) {
+    func open(_ urls: [URL], fragment: String? = nil) {
         guard !isQuitting else { return }
         let previous = openingTask
         openingTask = Task { [weak self] in
@@ -147,7 +147,9 @@ final class ApplicationController {
                 }
                 do {
                     let session = try await self.store.open(url)
+                    session.pendingFragment = fragment
                     self.present(session, accessURL: url)
+                    if session.editorReady { self.revealPendingFragment(session) }
                 } catch {
                     failures.append("\(url.lastPathComponent)：\(error.localizedDescription)")
                 }
@@ -359,6 +361,47 @@ final class ApplicationController {
             await session.save(.navigation)
         }
     }
+    func revealPendingFragment(_ session: DocumentSession) {
+        guard let fragment = session.pendingFragment, let editor = editor(for: session) else {
+            return
+        }
+        session.pendingFragment = nil
+        editor.navigate(fragment: fragment)
+    }
+
+    func navigateHistory(_ session: DocumentSession, forward: Bool) {
+        guard !session.isClosing, session.editorReady else { return }
+        editor(for: session)?.navigateHistory(forward: forward)
+    }
+
+    func openDocumentLink(_ href: String, from session: DocumentSession) {
+        guard !session.isClosing, !session.isClosed, !session.isEditing,
+            let parts = URLComponents(string: href)
+        else { return }
+        switch parts.scheme?.lowercased() {
+        case "http", "https", "mailto":
+            if let destination = parts.url { NSWorkspace.shared.open(destination) }
+        case nil, "file":
+            guard
+                parts.host == nil || parts.host == ""
+                    || (parts.scheme == "file" && parts.host == "localhost"),
+                !parts.path.isEmpty
+            else { return }
+            let target: URL
+            if parts.scheme != nil {
+                guard parts.path.hasPrefix("/") else { return }
+                target = URL(fileURLWithPath: parts.path)
+            } else {
+                guard let directory = session.url?.deletingLastPathComponent() else { return }
+                target = URL(fileURLWithPath: parts.path, relativeTo: directory)
+            }
+            if ManuscriptCodec.isMarkdownFile(target) {
+                open([target.standardizedFileURL], fragment: parts.fragment)
+            }
+        default: break
+        }
+    }
+
     func navigateRelative(_ session: DocumentSession, by delta: Int) {
         let headings = session.primaryHeadings
         let index = headings.firstIndex { $0.id == session.activePrimaryID } ?? 0
@@ -367,7 +410,6 @@ final class ApplicationController {
     }
     func toggleEditing(_ session: DocumentSession) {
         guard !session.isClosing, session.editorReady else { return }
-        session.showsSource = false
         if session.isEditing {
             Task { await withEditorLocked(session) { await session.finishEditing() } }
         } else {
@@ -381,7 +423,7 @@ final class ApplicationController {
         Task {
             _ = await flushEditor(session)
             session.setClosing(true)
-            if await ensureSaved(session) { closeSaved(session) }
+            if await confirmClose(session) { closeDocument(session) }
             session.setClosing(false)
             closing.remove(session.id)
         }
@@ -396,7 +438,7 @@ final class ApplicationController {
         }
     }
 
-    func closeSaved(_ session: DocumentSession) {
+    func closeDocument(_ session: DocumentSession) {
         guard let controller = windows.removeValue(forKey: session.id) else { return }
         searching.forget(session)
         remoteImageDocuments.remove(session.id)
@@ -432,14 +474,14 @@ final class ApplicationController {
                 session.setClosing(true)
             }
             for session in store.sessions {
-                if !(await ensureSaved(session)) {
+                if !(await confirmClose(session)) {
                     isQuitting = false
                     for opened in store.sessions { opened.setClosing(false) }
                     NSApp.reply(toApplicationShouldTerminate: false)
                     return
                 }
             }
-            for session in store.sessions { closeSaved(session) }
+            for session in store.sessions { closeDocument(session) }
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

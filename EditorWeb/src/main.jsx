@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   MDXEditor,
@@ -24,7 +24,7 @@ import {
   $isTextNode,
 } from 'lexical'
 import '@mdxeditor/editor/style.css'
-import { extractOutline, imagePreviewURL } from './markdown/markdown.js'
+import { extractOutline } from './markdown/markdown.js'
 import { rawMarkdownPlugin } from './markdown/rawMarkdown.jsx'
 import { engineBridgePlugin, runtime, post, postHistory } from './bridge/engineBridge.js'
 import {
@@ -33,9 +33,16 @@ import {
   navigate,
   refreshHeadingElements,
   captureReadingPosition,
+  focusReadingPosition,
+  resetNavigation,
+  navigateFragment,
+  navigateHistory,
 } from './editor/scrolling.js'
 import { codeBlockDescriptor } from './diagram/DiagramBlock.jsx'
+import { SourceHistory, exportedEndings } from './editor/sourceHistory.js'
+import { sourceViews } from './search/searchPresentation.js'
 import { SourceEditor } from './editor/SourceEditor.jsx'
+import { PageScrollbar } from './editor/PageScrollbar.jsx'
 import {
   search,
   replace,
@@ -55,7 +62,15 @@ import {
   stopTracking,
   inspectSync,
 } from './editor/documentSync.js'
+import {
+  configureImages,
+  previewImage,
+  subscribeImages,
+  imageVersion,
+} from './markdown/readingImages.js'
+import { installReadingInteractions } from './markdown/readingInteractions.js'
 import './styles/styles.css'
+import './styles/reading.css'
 
 const plugins = [
   headingsPlugin({ allowedHeadingLevels: [1, 2, 3, 4, 5, 6] }),
@@ -95,23 +110,6 @@ const compositionWaiters = new Set()
 function finishCompositionWaits() {
   for (const resolve of compositionWaiters) resolve()
   compositionWaiters.clear()
-}
-
-// Network images stay unloaded until the document or the user allows them.
-const blockedImagePlaceholder = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
-  '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="72"><rect width="320" height="72" rx="10" fill="#8883"/><text x="160" y="41" font-family="-apple-system,system-ui" font-size="14" fill="#888" text-anchor="middle">网络图片未加载</text></svg>',
-)}`
-const blockedImages = new Set()
-let blockedImagesTimer
-function noteBlockedImage(url) {
-  if (blockedImages.has(url)) return
-  blockedImages.add(url)
-  clearTimeout(blockedImagesTimer)
-  blockedImagesTimer = setTimeout(() => post('remoteImages', { blocked: blockedImages.size }), 50)
-}
-function resetBlockedImages() {
-  clearTimeout(blockedImagesTimer)
-  blockedImages.clear()
 }
 
 function applyOutline(headings, force = false) {
@@ -154,21 +152,70 @@ function markPending() {
 function publish(changed) {
   pendingPosted = false
   if (changed)
-    post('change', { source: runtime.source, sequence: runtime.sequence, composing: false })
+    post('change', {
+      source: runtime.source,
+      sequence: runtime.sequence,
+      composing: runtime.composing,
+      lineEndings: runtime.lineEndings,
+      sourceEdited: runtime.sourceEdited,
+    })
   else post('settled', { sequence: runtime.sequence })
 }
+let sourceHistory = new SourceHistory()
+let sourceNeedsImport = false
+let renderImport = null
+let nativeHistoryDirection = null
+
+function updateSourceHistory() {
+  runtime.canUndo = sourceHistory.undo.length > 0
+  runtime.canRedo = sourceHistory.redo.length > 0
+  postHistory()
+}
+
+function commitRichInput() {
+  if (runtime.cellDirty && runtime.activeEditor !== runtime.editor) {
+    runtime.activeEditor?.dispatchCommand(NESTED_EDITOR_UPDATED_COMMAND, undefined)
+    runtime.cellDirty = false
+  }
+  runtime.activeEditor?.read(() => {})
+  if (runtime.editor !== runtime.activeEditor) runtime.editor?.read(() => {})
+}
+
 let syncTiming = null
 // Validation builds keep every export's timing for the performance checks.
 const syncLog = []
 function syncDocument({ notify = true } = {}) {
-  if (!runtime.loaded || runtime.fallback || runtime.composing) return
+  if (
+    !runtime.loaded ||
+    runtime.fallback ||
+    runtime.composing ||
+    runtime.programmatic ||
+    (runtime.showsSource && sourceNeedsImport)
+  )
+    return
   const started = performance.now()
   const { text, outline } = exportDocument(runtime.outline)
   const exported = performance.now()
   applyOutline(outline)
   const changed = text !== runtime.source
   if (changed) {
+    let endings = exportedEndings(runtime.lineEndings, runtime.source, text)
+    if (nativeHistoryDirection !== null) {
+      let previousEndings = runtime.lineEndings
+      const previous = sourceHistory.step(runtime.source, nativeHistoryDirection, (value) => {
+        previousEndings = value
+      })
+      if (previous === text) endings = previousEndings
+      else sourceHistory.record(previous, text, false, previousEndings, endings)
+    } else sourceHistory.record(runtime.source, text, false, runtime.lineEndings, endings)
+    runtime.lineEndings = endings
     runtime.source = text
+    if (runtime.sourceEdited) updateSourceHistory()
+    else if (runtime.historyTarget === runtime.editor) {
+      runtime.canUndo = runtime.history.undoStack.length > 0
+      runtime.canRedo = runtime.history.redoStack.length > 0
+      postHistory()
+    }
     runtime.sequence++
     if (runtime.showsSource) runtime.updateSourcePreview?.(text)
     refreshSearch()
@@ -192,14 +239,20 @@ function syncDocument({ notify = true } = {}) {
   }
 }
 runtime.onDocumentDirty = () => {
-  if (!runtime.loaded || runtime.programmatic || runtime.fallback) return
+  if (
+    !runtime.loaded ||
+    runtime.programmatic ||
+    runtime.fallback ||
+    (runtime.showsSource && sourceNeedsImport)
+  )
+    return
   markPending()
   refreshSearch()
   scheduleExport(() => syncDocument())
 }
 // Fallback source view edits replace the whole text.
 function changed(source) {
-  if (!runtime.loaded || runtime.programmatic || source === runtime.source) return
+  if (!runtime.loaded) return
   runtime.source = source
   runtime.sequence++
   publish(true)
@@ -210,47 +263,64 @@ function changed(source) {
 function App() {
   const editorRef = useRef(null)
   const [readOnly, setReadOnly] = useState(true)
-  const [imageResourceBase, setImageResourceBase] = useState('')
-  const [remoteImages, setRemoteImages] = useState(false)
-  // A new handler makes MDXEditor request every image again, without reloading.
+  const imageGeneration = useSyncExternalStore(subscribeImages, imageVersion)
   const pluginsWithImages = useMemo(
     () => [
       ...plugins,
-      imagePlugin({
-        imagePreviewHandler: async (source) => {
-          const preview = imagePreviewURL(source)
-          if (/^https?:/i.test(preview) && !remoteImages) {
-            noteBlockedImage(preview)
-            return blockedImagePlaceholder
-          }
-          if (!preview.startsWith('myeditor-resource:')) return preview
-          const url = new URL(preview)
-          url.searchParams.set('base', imageResourceBase)
-          return url.href
-        },
-      }),
+      imagePlugin({ imagePreviewHandler: async (source) => previewImage(source) }),
     ],
-    [imageResourceBase, remoteImages],
+    [imageGeneration],
   )
   const [showsSource, setShowsSource] = useState(false)
   const [sourcePreview, setSourcePreview] = useState('')
+  const [importingSource, setImportingSource] = useState(false)
   const [fallback, setFallback] = useState(null)
   const [fallbackText, setFallbackText] = useState('')
-  const fallbackHistory = useRef({ undo: [], redo: [], lastChange: 0 })
+  // Import only after actual source edits. All flushes read runtime.source while
+  // the hidden Lexical tree is being rebuilt from the authoritative text.
+  function restoreRenderedDocument() {
+    const token = runtime.loadToken
+    const source = runtime.source
+    cancelOutline()
+    setImportingSource(true)
+    runtime.programmatic = true
+    const pending = importDocument(source, (value) => editorRef.current?.setMarkdown(value)).then(
+      async () => {
+        await nextFrame()
+        if (runtime.loadToken !== token || renderImport !== pending) return
+        if (!runtime.fallback) {
+          applyOutline(beginTracking(source, runtime.outline), true)
+          runtime.editor?.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined)
+        }
+        sourceNeedsImport = runtime.source !== source
+        runtime.programmatic = false
+        renderImport = null
+        setImportingSource(false)
+        if (sourceNeedsImport && !runtime.fallback && !runtime.showsSource)
+          return restoreRenderedDocument()
+        refreshSearch()
+        updateSourceHistory()
+      },
+    )
+    renderImport = pending
+    return pending
+  }
 
-  function fallbackEdit(value, history = true, force = false) {
-    if (value === runtime.source) return
-    if (history) {
-      const current = fallbackHistory.current
-      if (force || Date.now() - current.lastChange > 1000) current.undo.push(runtime.source)
-      current.redo = []
-      current.lastChange = force ? 0 : Date.now()
-    }
-    setFallbackText(value)
+  function fallbackEdit(
+    value,
+    history = true,
+    force = false,
+    endings = exportedEndings(runtime.lineEndings, runtime.source, value),
+  ) {
+    if (!runtime.loaded || (value === runtime.source && runtime.lineEndings === endings)) return
+    runtime.sourceEdited = true
+    if (history) sourceHistory.record(runtime.source, value, !force, runtime.lineEndings, endings)
+    runtime.lineEndings = endings
+    sourceNeedsImport = !runtime.fallback
+    if (runtime.fallback) setFallbackText(value)
+    else setSourcePreview(value)
     changed(value)
-    runtime.canUndo = fallbackHistory.current.undo.length > 0
-    runtime.canRedo = fallbackHistory.current.redo.length > 0
-    postHistory()
+    updateSourceHistory()
   }
 
   useEffect(() => {
@@ -259,26 +329,36 @@ function App() {
   }, [showsSource])
 
   useEffect(() => {
+    const endReadingInteractions = installReadingInteractions()
     mountCount++
     runtime.applyFallback = fallbackEdit
     runtime.updateSourcePreview = setSourcePreview
     async function applyHistory(command) {
-      if (runtime.fallback) {
-        const history = fallbackHistory.current
-        const [from, to] =
-          command === 'undo' ? [history.undo, history.redo] : [history.redo, history.undo]
-        if (from.length) {
-          to.push(runtime.source)
-          fallbackEdit(from.pop(), false)
-        }
-      } else
-        (runtime.historyTarget || runtime.activeEditor || runtime.editor)?.dispatchCommand(
+      if (runtime.composing) return
+      if (renderImport) await renderImport
+      if (runtime.sourceEdited || runtime.fallback) {
+        syncDocument()
+        let endings = runtime.lineEndings
+        const value = sourceHistory.step(runtime.source, command === 'redo', (value) => {
+          endings = value
+        })
+        if (value === runtime.source && endings === runtime.lineEndings) return
+        fallbackEdit(value, false, false, endings)
+        if (!runtime.fallback && !runtime.showsSource) await restoreRenderedDocument()
+        updateSourceHistory()
+        return
+      }
+      nativeHistoryDirection = command === 'redo'
+      try {
+        ;(runtime.historyTarget || runtime.activeEditor || runtime.editor)?.dispatchCommand(
           command === 'undo' ? UNDO_COMMAND : REDO_COMMAND,
           undefined,
         )
-      await nextFrame()
-      if (runtime.fallback) publish(false)
-      else syncDocument()
+        await nextFrame()
+        syncDocument()
+      } finally {
+        nativeHistoryDirection = null
+      }
       refreshSearch()
       if (runtime.historyTarget === runtime.editor) {
         runtime.canUndo = runtime.history.undoStack.length > 0
@@ -286,13 +366,21 @@ function App() {
         postHistory()
       }
     }
+    let historyCommands = Promise.resolve()
+    function queueHistory(command) {
+      const token = runtime.loadToken
+      const next = historyCommands.then(() => {
+        if (token === runtime.loadToken) return applyHistory(command)
+      })
+      historyCommands = next.catch(() => {})
+      return next
+    }
     window.MyEditor = {
       async load(options) {
         const token = ++runtime.loadToken
         finishCompositionWaits()
         cancelWheel()
         resetSearch()
-        resetBlockedImages()
         cancelOutline()
         stopTracking()
         pendingPosted = false
@@ -302,6 +390,8 @@ function App() {
         runtime.loaded = false
         runtime.sessionID = options.sessionID
         runtime.revision = options.revision
+        document.querySelector('.reading-lightbox')?.close()
+        configureImages(options, true)
         runtime.validation = !!options.validation
         runtime.sequence = 0
         runtime.source = options.source
@@ -311,7 +401,13 @@ function App() {
         runtime.canRedo = false
         runtime.historyTarget = null
         runtime.cellDirty = false
-        fallbackHistory.current = { undo: [], redo: [], lastChange: 0 }
+        sourceHistory = new SourceHistory()
+        runtime.sourceEdited = false
+        runtime.lineEndings = options.lineEndings ?? null
+        sourceNeedsImport = false
+        renderImport = null
+        setImportingSource(false)
+        resetNavigation()
         setFallback(null)
         setFallbackText(options.source)
         await importDocument(options.source, (source) => editorRef.current?.setMarkdown(source))
@@ -363,8 +459,17 @@ function App() {
         appliedLayoutKey = layoutKey
         const wasReadOnly = runtime.readOnly
         // The source preview shows exported Markdown; export pending edits first.
-        if (options.showsSource && !runtime.showsSource) syncDocument()
+        if (options.showsSource && !runtime.showsSource) {
+          commitRichInput()
+          syncDocument()
+        }
+        const leavingSource = runtime.showsSource && !options.showsSource
+        if (runtime.showsSource !== !!options.showsSource) sourceHistory.lastInput = 0
         runtime.showsSource = !!options.showsSource
+        if (leavingSource && !runtime.fallback) {
+          if (sourceNeedsImport) restoreRenderedDocument()
+          else syncDocument()
+        }
         setShowsSource(runtime.showsSource)
         setSourcePreview(runtime.source)
         runtime.readOnly = options.readOnly
@@ -399,11 +504,7 @@ function App() {
           )
         this.setAppearance(options.appearance, options.resolvedDarkAppearance)
         if (!options.readOnly && wasReadOnly && !options.preserveFocus) {
-          requestAnimationFrame(() =>
-            document
-              .querySelector('.document-content, .source-fallback .cm-content')
-              ?.focus({ preventScroll: true }),
-          )
+          requestAnimationFrame(focusReadingPosition)
         }
         cancelWheel()
         refreshSearch()
@@ -418,14 +519,15 @@ function App() {
             }),
           )
         }
-        setImageResourceBase(options.resourceBase || '')
-        if (options.remoteImages) resetBlockedImages()
-        setRemoteImages(!!options.remoteImages)
+        if (!options.readOnly || options.showsSource)
+          document.querySelector('.reading-lightbox')?.close()
+        configureImages(options)
       },
       // Native reads the source from the reply; calls made inside the page
       // (search and replace) also notify native of the exported change.
       async flush(commitComposition = false, notify = false) {
         const revision = runtime.revision
+        if (renderImport) await renderImport
         if (commitComposition && runtime.composing) {
           document.activeElement?.blur()
           await Promise.resolve()
@@ -433,14 +535,7 @@ function App() {
         if (runtime.composing) await new Promise((resolve) => compositionWaiters.add(resolve))
         // A hidden system tab may not receive animation frames. Lexical's public
         // force-commit read drains updates without waiting for the view to paint.
-        if (!runtime.fallback) {
-          if (runtime.cellDirty && runtime.activeEditor !== runtime.editor) {
-            runtime.activeEditor?.dispatchCommand(NESTED_EDITOR_UPDATED_COMMAND, undefined)
-            runtime.cellDirty = false
-          }
-          runtime.activeEditor?.read(() => {})
-          if (runtime.editor !== runtime.activeEditor) runtime.editor?.read(() => {})
-        }
+        if (!runtime.fallback && !sourceNeedsImport) commitRichInput()
         await Promise.resolve()
         if (!runtime.loaded || runtime.composing || revision !== runtime.revision)
           return { ok: false }
@@ -449,17 +544,21 @@ function App() {
           ok: true,
           source: runtime.source,
           sequence: runtime.sequence,
+          lineEndings: runtime.lineEndings,
+          sourceEdited: runtime.sourceEdited,
           revision: runtime.revision,
           sessionID: runtime.sessionID,
         }
       },
       undo() {
-        return applyHistory('undo')
+        return queueHistory('undo')
       },
       redo() {
-        return applyHistory('redo')
+        return queueHistory('redo')
       },
       navigate,
+      navigateFragment,
+      navigateHistory,
       addWheelDelta,
       cancelWheel,
       search,
@@ -481,6 +580,10 @@ function App() {
           search: inspectSearch(),
           sync: {
             ...inspectSync(),
+            undoDepth: runtime.history?.undoStack.length,
+            historyOwner: runtime.historyTarget === runtime.editor ? 'document' : 'nested',
+            lineEndings: runtime.lineEndings,
+            sourceEdited: runtime.sourceEdited,
             lastSync: syncTiming,
             log: syncLog.slice(-20),
           },
@@ -488,6 +591,11 @@ function App() {
             '.document-content h1,.document-content h2,.document-content h3,.document-content h4,.document-content h5,.document-content h6',
           ).length,
         }
+      },
+      validationEditSource(from, to, text) {
+        if (!runtime.validation || !runtime.showsSource)
+          throw new Error('Validation source view required')
+        return sourceViews.get('source-preview')?.replace(runtime.source, [{ from, to }], text)
       },
       async validationEdit(text) {
         if (!runtime.validation) throw new Error('Validation is not enabled')
@@ -524,13 +632,23 @@ function App() {
       cancelWheel()
       cancelOutline()
       runtime.updateSourcePreview = null
+      endReadingInteractions()
       delete window.MyEditor
     }
   }, [])
 
   return (
     <main
+      id="document-stage"
       className={`editor-stage${showsSource || fallback ? ' source-stage' : ''}`}
+      onKeyDownCapture={(event) => {
+        if (runtime.sourceEdited && event.metaKey && event.key.toLowerCase() === 'z') {
+          event.preventDefault()
+          event.stopPropagation()
+          if (event.shiftKey) window.MyEditor.redo()
+          else window.MyEditor.undo()
+        }
+      }}
       onBeforeInputCapture={(event) => {
         if (runtime.loaded && !runtime.programmatic && !runtime.readOnly) {
           const inSource = !!event.target.closest?.('[data-source-key]')
@@ -538,7 +656,7 @@ function App() {
           runtime.cellDirty = !inSource && !!event.target.closest?.('td,th')
           markPending()
           // Settles the native pending marker even when the input changes nothing.
-          if (runtime.fallback)
+          if (runtime.fallback || runtime.showsSource)
             requestAnimationFrame(() => {
               if (pendingPosted) publish(false)
             })
@@ -552,7 +670,7 @@ function App() {
       onCompositionEndCapture={() => {
         runtime.composing = false
         queueMicrotask(() => {
-          if (runtime.fallback) {
+          if (runtime.fallback || runtime.showsSource) {
             if (pendingPosted) publish(false)
           } else syncDocument()
           post('composition', { composing: false })
@@ -576,7 +694,7 @@ function App() {
         <MDXEditor
           ref={editorRef}
           markdown=""
-          readOnly={readOnly}
+          readOnly={readOnly || importingSource}
           trim={false}
           contentEditableClassName="document-content"
           plugins={pluginsWithImages}
@@ -596,10 +714,11 @@ function App() {
         <div className="source-fallback">
           <SourceEditor
             value={sourcePreview}
-            readOnly={true}
+            readOnly={readOnly}
+            onChange={fallbackEdit}
             nodeKey="source-preview"
             fullDocument
-            label="Markdown 源码预览（只读）"
+            label="Markdown 源码"
           />
         </div>
       )}
@@ -619,4 +738,9 @@ function App() {
   )
 }
 
-createRoot(document.getElementById('root')).render(<App />)
+createRoot(document.getElementById('root')).render(
+  <>
+    <App />
+    <PageScrollbar />
+  </>,
+)

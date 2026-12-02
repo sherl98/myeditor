@@ -24,44 +24,44 @@ struct DocumentSearchView: View {
                 .frame(width: 36).lineLimit(1).minimumScaleFactor(0.6)
                 .accessibilityLabel("搜索结果：\(state.current) / \(state.count)")
             }
-            Button {
-                application.searching.findNext(session, by: -1)
-            } label: {
-                Image(systemName: "chevron.up").frame(width: 22, height: 28)
+            if state.showsNavigation {
+                Button {
+                    application.searching.findNext(session, by: -1)
+                } label: {
+                    Image(systemName: "chevron.up").frame(width: 22, height: 28)
+                }
+                .help("上一处 · ⇧⌘G").accessibilityLabel("上一处匹配")
+                .disabled(state.isSearching)
+                Button {
+                    application.searching.findNext(session, by: 1)
+                } label: {
+                    Image(systemName: "chevron.down").frame(width: 22, height: 28)
+                }
+                .help("下一处 · ⌘G").accessibilityLabel("下一处匹配")
+                .disabled(state.isSearching)
             }
-            .help("上一处 · ⇧⌘G").accessibilityLabel("上一处匹配")
-            .disabled(state.count == 0 || state.isSearching)
-            Button {
-                application.searching.findNext(session, by: 1)
-            } label: {
-                Image(systemName: "chevron.down").frame(width: 22, height: 28)
-            }
-            .help("下一处 · ⌘G").accessibilityLabel("下一处匹配")
-            .disabled(state.count == 0 || state.isSearching)
             Menu {
                 Button {
-                    state.mode = .find
                     state.showsReplacement = false
                     state.focusRequest += 1
                 } label: {
-                    if state.mode == .find {
+                    if !state.showsReplacement {
                         Label("查找", systemImage: "checkmark")
                     } else {
                         Text("查找")
                     }
                 }
                 Button {
-                    state.mode = .replace
                     state.showsReplacement = true
                 } label: {
-                    if state.mode == .replace {
+                    if state.showsReplacement {
                         Label("替换", systemImage: "checkmark")
                     } else {
                         Text("替换")
                     }
                 }
             } label: {
-                Image(systemName: "text.magnifyingglass")
+                Image(systemName: "slider.horizontal.3")
                     .symbolRenderingMode(.hierarchical)
                     .frame(width: 24, height: 28)
             }
@@ -100,7 +100,8 @@ struct DocumentSearchView: View {
                 Button("替换全部") { application.searching.replace(session, all: true) }
             }
             .disabled(
-                !state.canReplace || session.isComposing || session.isClosing || session.showsSource
+                !state.canReplace || session.isComposing || session.isClosing
+                    || (session.showsSource && !session.isEditing)
             )
         }
         .padding(16).frame(width: 380)

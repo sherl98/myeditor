@@ -22,6 +22,8 @@ export const runtime = {
   composing: false,
   readOnly: true,
   showsSource: false,
+  sourceEdited: false,
+  lineEndings: null,
   // Whole-document CodeMirror view for syntax the rich editor cannot load.
   fallback: false,
   validation: false,
@@ -65,7 +67,7 @@ export const engineBridgePlugin = realmPlugin({
       const undo = editor.registerCommand(
         CAN_UNDO_COMMAND,
         (value) => {
-          if (!runtime.fallback && runtime.historyTarget === editor) {
+          if (!runtime.sourceEdited && !runtime.fallback && runtime.historyTarget === editor) {
             runtime.canUndo = value
             postHistory()
           }
@@ -76,7 +78,7 @@ export const engineBridgePlugin = realmPlugin({
       const redo = editor.registerCommand(
         CAN_REDO_COMMAND,
         (value) => {
-          if (!runtime.fallback && runtime.historyTarget === editor) {
+          if (!runtime.sourceEdited && !runtime.fallback && runtime.historyTarget === editor) {
             runtime.canRedo = value
             postHistory()
           }
@@ -96,7 +98,11 @@ export const engineBridgePlugin = realmPlugin({
       const undo = editor.registerCommand(
         CAN_UNDO_COMMAND,
         (value) => {
-          if (!runtime.fallback && (!runtime.historyTarget || runtime.historyTarget === editor)) {
+          if (
+            !runtime.sourceEdited &&
+            !runtime.fallback &&
+            (!runtime.historyTarget || runtime.historyTarget === editor)
+          ) {
             runtime.canUndo = value
             postHistory()
           }
@@ -107,7 +113,11 @@ export const engineBridgePlugin = realmPlugin({
       const redo = editor.registerCommand(
         CAN_REDO_COMMAND,
         (value) => {
-          if (!runtime.fallback && (!runtime.historyTarget || runtime.historyTarget === editor)) {
+          if (
+            !runtime.sourceEdited &&
+            !runtime.fallback &&
+            (!runtime.historyTarget || runtime.historyTarget === editor)
+          ) {
             runtime.canRedo = value
             postHistory()
           }

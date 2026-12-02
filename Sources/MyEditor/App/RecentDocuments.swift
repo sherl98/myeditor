@@ -10,6 +10,7 @@ final class RecentDocuments {
         var id: String { path }
         var url: URL { URL(fileURLWithPath: path) }
     }
+    private static let limit = 10
     private(set) var entries: [Entry]
     var expanded: Bool {
         didSet { defaults.set(expanded, forKey: "reader.recentsExpanded") }
@@ -22,7 +23,7 @@ final class RecentDocuments {
             defaults.data(forKey: "reader.recentDocuments").flatMap {
                 try? JSONDecoder().decode([Entry].self, from: $0)
             } ?? []
-        entries = Array(stored.prefix(5))
+        entries = Array(stored.prefix(Self.limit))
         expanded = defaults.object(forKey: "reader.recentsExpanded") as? Bool ?? true
     }
 
@@ -36,7 +37,7 @@ final class RecentDocuments {
             Entry(
                 path: path, bookmark: previousEntry?.bookmark,
                 securityScoped: previousEntry?.securityScoped), at: 0)
-        entries = Array(entries.prefix(5))
+        entries = Array(entries.prefix(Self.limit))
         persist()
         // File Provider bookmark work must not block the window's main thread.
         Task { [weak self] in
@@ -66,6 +67,11 @@ final class RecentDocuments {
             self.entries[index].securityScoped = bookmark.scoped
             self.persist()
         }
+    }
+
+    func clear() {
+        entries.removeAll()
+        persist()
     }
 
     func remove(_ entry: Entry) {

@@ -14,6 +14,7 @@ struct ChapterRail: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered: String?
     @State private var presented: String?
+    @State private var cardHovered = false
     @State private var revealTask: Task<Void, Never>?
     @State private var frames: [String: CGRect] = [:]
     @State private var cardHeight: CGFloat = 82
@@ -29,19 +30,22 @@ struct ChapterRail: View {
                     ScrollView(.vertical) {
                         VStack(spacing: 0) {
                             ForEach(headings) { heading in
+                                let highlighted =
+                                    hovered == heading.id
+                                    || (cardHovered && presented == heading.id)
                                 Button {
                                     application.navigate(session, to: heading.id)
                                 } label: {
                                     RoundedRectangle(cornerRadius: 2)
                                         .fill(
-                                            hovered == heading.id
+                                            highlighted
                                                 ? Color.primary
                                                 : (heading.id == session.activePrimaryID
                                                     ? Color.accentColor
                                                     : Color.secondary.opacity(0.5))
                                         )
                                         .frame(
-                                            width: hovered == heading.id ? 44 : 20,
+                                            width: highlighted ? 24 : 10,
                                             height: heading.id == session.activePrimaryID ? 3 : 2
                                         )
                                         .frame(width: 46, height: spacing, alignment: .leading)
@@ -53,7 +57,7 @@ struct ChapterRail: View {
                                 .id(heading.id)
                                 .animation(
                                     reduceMotion ? nil : .easeOut(duration: 0.12),
-                                    value: hovered == heading.id
+                                    value: highlighted
                                 )
                                 .onHover { inside in
                                     if inside {
@@ -88,23 +92,35 @@ struct ChapterRail: View {
                         proxy.scrollTo(id, anchor: .center)
                     }
                 }
-                if let presented, let heading = headings.first(where: { $0.id == presented }),
+                .frame(width: 58)
+                if let presented,
+                    let index = session.outline.firstIndex(where: { $0.id == presented }),
                     let frame = frames[presented]
                 {
+                    let heading = session.outline[index]
+                    let children = session.outline[(index + 1)...].prefix {
+                        $0.level > heading.level
+                    }
                     let tick = frame.midY
                     if tick >= 0 && tick <= height {
                         let center = min(
                             max(tick, cardHeight / 2), max(cardHeight / 2, height - cardHeight / 2))
                         ChapterPreviewCard(
-                            title: heading.title, count: heading.characterCount.formatted(),
-                            pointerY: tick - center + cardHeight / 2
-                        )
+                            heading: heading, children: children, activeID: session.activeHeadingID,
+                            maxHeight: height, pointerY: tick - center + cardHeight / 2
+                        ) { target in
+                            clearHover()
+                            application.navigate(session, to: target)
+                        }
                         .frame(width: 256)
                         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) {
                             cardHeight = $0
                         }
+                        .onHover { inside in
+                            cardHovered = inside
+                            updatePreview()
+                        }
                         .position(x: 56 + 128, y: center)
-                        .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
             }
@@ -125,15 +141,19 @@ struct ChapterRail: View {
     private func setHovered(_ id: String?) {
         guard hovered != id else { return }
         hovered = id
+        updatePreview()
+    }
+
+    private func updatePreview() {
         revealTask?.cancel()
-        if presented != nil, let id {
-            presented = id
+        if hovered == nil && cardHovered { return }
+        if presented != nil, let hovered {
+            presented = hovered
             return
         }
         revealTask = Task { @MainActor in
-            do { try await Task.sleep(for: .milliseconds(id == nil ? 60 : 150)) } catch { return }
-            guard hovered == id else { return }
-            presented = id
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            presented = hovered
             revealTask = nil
         }
     }
@@ -141,20 +161,59 @@ struct ChapterRail: View {
         revealTask?.cancel()
         revealTask = nil
         hovered = nil
+        cardHovered = false
         presented = nil
     }
 }
 
 private struct ChapterPreviewCard: View {
-    let title: String
-    let count: String
+    let heading: DocumentHeading
+    let children: ArraySlice<DocumentHeading>
+    let activeID: String?
+    let maxHeight: CGFloat
     let pointerY: CGFloat
+    let navigate: (String) -> Void
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(3)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("约 \(count) 字").font(.system(size: 13)).foregroundStyle(.secondary)
+            Button {
+                navigate(heading.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(heading.title).font(.system(size: 14, weight: .semibold)).lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("约 \(heading.characterCount.formatted()) 字")
+                        .font(.system(size: 13)).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            if !children.isEmpty {
+                Divider()
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(children) { child in
+                            Button {
+                                navigate(child.id)
+                            } label: {
+                                Text(child.title)
+                                    .font(.system(size: 13))
+                                    .lineLimit(1)
+                                    .padding(.leading, CGFloat(child.level - heading.level - 1) * 9)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(height: 26)
+                                    .contentShape(Rectangle())
+                            }
+                            .foregroundStyle(child.id == activeID ? Color.accentColor : .primary)
+                            .accessibilityAddTraits(child.id == activeID ? .isSelected : [])
+                            .help(child.title)
+                        }
+                    }
+                }
+                .frame(height: min(208, max(26, maxHeight - 112), CGFloat(children.count) * 26))
+            }
         }
+        .buttonStyle(.plain)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 14).padding(.leading, 24).padding(.trailing, 18)
         .background {

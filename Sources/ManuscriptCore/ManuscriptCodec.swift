@@ -59,19 +59,66 @@ public enum ManuscriptCodec {
         public let byteOrderMark: Bool
         public let crlf: Bool
         public let trailingNewline: Bool
+        public var hasMixedEndings: Bool { !mixedLines.isEmpty }
+        fileprivate let mixedLines: [String]
+        fileprivate let lineEndings: [Bool]
+
         public init(_ source: String) {
             byteOrderMark = source.utf8.starts(with: [0xEF, 0xBB, 0xBF])
+            trailingNewline = source.utf8.last == 0x0A
             var previous: UInt8 = 0
-            var crlf = false
+            var hasCRLF = false
+            var hasLF = false
             for byte in source.utf8 {
-                if byte == 0x0A, previous == 0x0D {
-                    crlf = true
-                    break
+                if byte == 0x0A {
+                    if previous == 0x0D { hasCRLF = true } else { hasLF = true }
                 }
                 previous = byte
             }
-            self.crlf = crlf
-            trailingNewline = source.utf8.last == 0x0A
+            crlf = hasCRLF
+            if hasCRLF && hasLF {
+                mixedLines = ManuscriptCodec.editorSource(source).components(separatedBy: "\n")
+                var endings: [Bool] = []
+                previous = 0
+                for byte in source.utf8 {
+                    if byte == 0x0A { endings.append(previous == 0x0D) }
+                    previous = byte
+                }
+                lineEndings = endings
+            } else {
+                mixedLines = []
+                lineEndings = []
+            }
+        }
+
+        // Match unchanged lines and retain their original terminators. Replaced
+        // lines inherit their predecessors' terminators within the same edit.
+        fileprivate func applyingMixedEndings(to text: String) -> String {
+            let lines = text.components(separatedBy: "\n")
+            let delta = lines.difference(from: mixedLines)
+            let removed = Set(
+                delta.removals.map { change -> Int in
+                    if case .remove(let index, _, _) = change { return index }
+                    preconditionFailure()
+                })
+            let inserted = Set(
+                delta.insertions.map { change -> Int in
+                    if case .insert(let index, _, _) = change { return index }
+                    preconditionFailure()
+                })
+            var old = 0
+            var result = ""
+            for (index, line) in lines.enumerated() {
+                result += line
+                guard index < lines.count - 1 else { break }
+                if !inserted.contains(index) {
+                    while removed.contains(old) { old += 1 }
+                }
+                let ending = lineEndings[min(old, lineEndings.count - 1)]
+                result += ending ? "\r\n" : "\n"
+                if !inserted.contains(index) || removed.contains(old) { old += 1 }
+            }
+            return result
         }
     }
 
@@ -79,13 +126,48 @@ public enum ManuscriptCodec {
         let text = source.hasPrefix("\u{FEFF}") ? String(source.dropFirst()) : source
         return text.utf8.contains(0x0D) ? text.replacingOccurrences(of: "\r\n", with: "\n") : text
     }
+    public static func lineEndings(in source: String) -> String {
+        var mask: [UInt8] = []
+        var previous: UInt8 = 0
+        for byte in source.utf8 {
+            if byte == 10 { mask.append(previous == 13 ? 49 : 48) }
+            previous = byte
+        }
+        return String(decoding: mask, as: UTF8.self)
+    }
+
+    private static func applyLineEndings(_ mask: String, to text: String) -> String? {
+        var result: [UInt8] = []
+        result.reserveCapacity(text.utf8.count + mask.utf8.count)
+        var bits = mask.utf8.makeIterator()
+        for byte in text.utf8 {
+            if byte == 10 {
+                guard let bit = bits.next(), bit == 48 || bit == 49 else { return nil }
+                if bit == 49 { result.append(13) }
+            }
+            result.append(byte)
+        }
+        guard bits.next() == nil else { return nil }
+        return String(decoding: result, as: UTF8.self)
+    }
     /// The editor preserves the original trailing newlines of unedited text. A
     /// file that ended with a newline keeps at least one.
-    public static func encodedSource(_ text: String, format: SourceFormat) -> String {
+    public static func encodedSource(
+        _ text: String, format: SourceFormat, preserveFinalNewline: Bool = true,
+        lineEndings: String? = nil
+    ) -> String {
         var result =
             text.utf8.contains(0x0D) ? text.replacingOccurrences(of: "\r\n", with: "\n") : text
-        if format.trailingNewline, !result.isEmpty, result.utf8.last != 0x0A { result += "\n" }
-        if format.crlf { result = result.replacingOccurrences(of: "\n", with: "\r\n") }
+        if preserveFinalNewline, format.trailingNewline, !result.isEmpty, result.utf8.last != 0x0A {
+            result += "\n"
+        }
+        if !format.mixedLines.isEmpty {
+            result =
+                lineEndings.flatMap { applyLineEndings($0, to: result) }
+                ?? format.applyingMixedEndings(to: result)
+        } else if format.crlf {
+            result = result.replacingOccurrences(of: "\n", with: "\r\n")
+        }
         return format.byteOrderMark ? "\u{FEFF}" + result : result
     }
     public static func encodedSource(_ text: String, matching original: String) -> String {

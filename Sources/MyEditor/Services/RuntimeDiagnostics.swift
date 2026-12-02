@@ -43,7 +43,6 @@ import OSLog
             "physicalFootprintBytes": status == KERN_SUCCESS ? vm.phys_footprint : 0,
             "residentBytes": status == KERN_SUCCESS ? vm.resident_size : 0,
             "fileDescriptors": Int(actualFDBytes) / MemoryLayout<proc_fdinfo>.size,
-            "scrollEventMonitors": MarkdownWebEditor.Coordinator.activeWheelMonitors,
             "timestamp": ISO8601DateFormatter().string(from: Date()),
         ]
         if let released { entry["closedSessionReleased"] = released }

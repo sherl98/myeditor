@@ -20,11 +20,11 @@ extension ApplicationController {
         guard let session = activeSession else { return }
         Task { await save(session, reason: .explicit, commitComposition: false) }
     }
-    func ensureSaved(_ session: DocumentSession) async -> Bool {
+    func confirmClose(_ session: DocumentSession) async -> Bool {
         if session.isUntitled {
             let result = await saveNewDocument(session, closing: true)
             if result == .discarded {
-                closeSaved(session)
+                closeDocument(session)
                 return true
             }
             return result == .saved
@@ -37,14 +37,20 @@ extension ApplicationController {
             windows[session.id]?.window?.makeKeyAndOrderFront(nil)
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "“\(session.displayName)”尚未保存"
-            alert.informativeText = (session.issue ?? "请先完成输入。") + "\n文档将保持打开，直到保存成功或另存副本。"
-            alert.addButton(withTitle: session.editorRecoveryRequired ? "恢复最近同步的正文" : "重试")
+            let offersDiscard = session.hasUnsavedChanges
+            alert.messageText =
+                offersDiscard ? "“\(session.displayName)”有未保存的修改" : "暂时无法关闭“\(session.displayName)”"
+            alert.informativeText = session.issue ?? "请先完成正在输入的文字。"
+            alert.addButton(withTitle: session.editorRecoveryRequired ? "恢复最近同步的正文" : "重试保存")
             alert.addButton(withTitle: "另存副本…")
-            alert.addButton(withTitle: "取消关闭")
-            alert.buttons[2].keyEquivalent = "\u{1b}"
+            if offersDiscard {
+                alert.informativeText += "\n直接关闭将舍弃未保存的修改。"
+                alert.addButton(withTitle: "直接关闭").hasDestructiveAction = true
+            }
+            alert.addButton(withTitle: "取消关闭").keyEquivalent = "\u{1b}"
             let response = await show(alert, window: windows[session.id]?.window)
             if response == .alertSecondButtonReturn { return await saveCopy(session) }
+            if offersDiscard && response == .alertThirdButtonReturn { return true }
             if response != .alertFirstButtonReturn { return false }
             if session.editorRecoveryRequired {
                 editor(for: session)?.recover()

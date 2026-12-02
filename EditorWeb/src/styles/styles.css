@@ -35,10 +35,37 @@
 }
 html {
   overflow-x: hidden;
+  scrollbar-width: none;
 }
-/* Keep classic scrollbars from shifting the rendered page's visual center. */
-html:has(.editor-stage:not(.source-stage)) {
-  scrollbar-gutter: stable both-edges;
+.page-scrollbar {
+  position: fixed;
+  z-index: 5;
+  inset: 0 0 0 auto;
+  width: 16px;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.page-scrollbar > span {
+  position: absolute;
+  right: 3px;
+  width: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 46%, transparent);
+  opacity: 0;
+  transition: opacity 140ms ease;
+  pointer-events: none;
+}
+.page-scrollbar:is(.awake, :hover, .dragging, :focus-visible) > span {
+  opacity: 1;
+}
+.page-scrollbar:is(:hover, .dragging) > span {
+  background: color-mix(in srgb, var(--text) 60%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .page-scrollbar > span {
+    transition: none;
+  }
 }
 body {
   margin: 0;
@@ -378,13 +405,34 @@ body {
   margin-right: auto;
 }
 .source-toolbar button,
-.source-toolbar select {
+.source-toolbar input {
   font: inherit;
   color: var(--secondary);
   border: 0;
   border-radius: 5px;
   background: transparent;
   padding: 3px 6px;
+}
+.source-toolbar input {
+  width: 10ch;
+  min-width: 5ch;
+  border: 1px solid var(--line);
+}
+.syntax-keyword {
+  color: light-dark(#89418b, #dfa0df);
+}
+.syntax-string {
+  color: light-dark(#32693b, #98ca9a);
+}
+.syntax-literal {
+  color: light-dark(#984d25, #efb38c);
+}
+.syntax-name {
+  color: light-dark(#285c92, #98bef2);
+}
+.syntax-comment {
+  color: var(--secondary);
+  font-style: italic;
 }
 .source-toolbar button:hover {
   color: var(--text);

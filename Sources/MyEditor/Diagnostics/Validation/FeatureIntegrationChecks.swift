@@ -84,7 +84,8 @@
             // "perf" only runs when named: it records timings rather than gating regressions.
             for group in [
                 "new-document", "typography", "search-clear", "search", "mermaid", "large", "fonts",
-                "empty", "recovery", "fidelity", "interaction", "perf",
+                "empty", "recovery", "moved-file", "fidelity", "interaction", "repository-docs",
+                "code", "perf",
             ]
             where (phase == "all" && group != "perf")
                 || phase.split(separator: ",").contains(Substring(group))
@@ -93,6 +94,9 @@
                 do {
                     if group == "interaction" {
                         completed = try await InteractionIntegrationChecks.run(
+                            application: application, directory: directory)
+                    } else if group == "repository-docs" {
+                        completed = try await RepositoryDocumentChecks.run(
                             application: application, directory: directory)
                     } else if group == "fidelity" {
                         completed = try await FidelityIntegrationChecks.run(
@@ -109,6 +113,68 @@
                     } else if group == "recovery" {
                         completed = try await RecoveryIntegrationChecks.run(
                             application: application, directory: directory)
+                    } else if group == "moved-file" {
+                        func button(_ title: String, in view: NSView) -> NSButton? {
+                            if let button = view as? NSButton, button.title == title {
+                                return button
+                            }
+                            return view.subviews.lazy.compactMap { button(title, in: $0) }.first
+                        }
+                        func close(_ window: NSWindow, choosing title: String) async throws {
+                            window.performClose(nil)
+                            try await wait("Close confirmation appears") {
+                                window.attachedSheet != nil
+                            }
+                            guard let view = window.attachedSheet?.contentView,
+                                let choice = button(title, in: view),
+                                button("另存副本…", in: view) != nil
+                            else {
+                                throw Failure(message: "Expected close options including " + title)
+                            }
+                            choice.performClick(nil)
+                        }
+                        let destination = directory.appendingPathComponent("B", isDirectory: true)
+                        try FileManager.default.createDirectory(
+                            at: destination, withIntermediateDirectories: true)
+                        let source = "# 已保存\n"
+                        for edited in [false, true] {
+                            let (session, bridge) = try await open(source, name: "外部移动")
+                            guard let original = session.url,
+                                let window = application.validationWindow(for: session)
+                            else { throw Failure(message: "Moved document has a window") }
+                            let moved = destination.appendingPathComponent(
+                                original.lastPathComponent)
+                            try FileManager.default.moveItem(at: original, to: moved)
+                            try await wait("External move is detected") { session.issue != nil }
+                            if edited {
+                                application.toggleEditing(session)
+                                _ = try await bridge.evaluateForValidation(
+                                    "return await window.MyEditor.validationEdit('尚未写入磁盘')")
+                                try await wait("Editor has unsaved changes") {
+                                    session.hasDraft && session.source.contains("尚未写入磁盘")
+                                }
+                                let draft = session.source
+                                try await close(window, choosing: "取消关闭")
+                                try await wait("Close is cancelled") {
+                                    window.attachedSheet == nil && !session.isClosing
+                                }
+                                try check(
+                                    !session.isClosed && session.hasDraft
+                                        && session.source == draft,
+                                    "Cancel keeps the window open with the complete draft")
+                                try await close(window, choosing: "直接关闭")
+                            } else {
+                                window.performClose(nil)
+                            }
+                            try await wait("Moved document closes") { session.isClosed }
+                            try check(
+                                !FileManager.default.fileExists(atPath: original.path)
+                                    && (try Data(contentsOf: moved)) == Data(source.utf8),
+                                edited
+                                    ? "Direct close preserves the moved file and leaves the old path empty"
+                                    : "An unedited moved document closes without a prompt or a write"
+                            )
+                        }
                     } else if group == "search-clear" {
                         completed = try await SearchIntegrationChecks.run(
                             application: application, directory: directory)
@@ -170,6 +236,42 @@
                         try check(
                             session.source == beforeStale,
                             "Stale document commands cannot overwrite content")
+                        try await close(session)
+                    } else if group == "code" {
+                        let code = "let label = \"未更改\""
+                        let source = "# 代码\n\n```swift\n" + code + "\n```\n"
+                        let (session, bridge) = try await open(source, name: "代码高亮和剪贴板")
+                        let copied =
+                            try await bridge.evaluateForValidation(
+                                """
+                                for (let i = 0; i < 60 && !document.querySelector('.code-block .syntax-keyword'); i++)
+                                  await new Promise(resolve => setTimeout(resolve, 50));
+                                const block = document.querySelector('.code-block');
+                                if (!block?.querySelector('.syntax-keyword')) return false;
+                                block.querySelector('[aria-label="复制代码"]').click();
+                                return true;
+                                """) as? Bool == true
+                        try check(copied, "Swift fence loads its syntax highlighting")
+                        let board = NSPasteboard(name: .init("MyEditor.Validation.Copy"))
+                        try await wait("Copy places the original code on the pasteboard") {
+                            board.string(forType: .string) == code
+                        }
+                        try check(
+                            session.source == source && !session.hasDraft && !session.canUndo,
+                            "Highlighting and copying leave the document untouched")
+                        application.toggleEditing(session)
+                        _ = try await bridge.evaluateForValidation(
+                            """
+                            for (let i = 0; i < 40 && !document.querySelector('input[aria-label="代码语言"]'); i++)
+                              await new Promise(resolve => setTimeout(resolve, 50));
+                            const input = document.querySelector('input[aria-label="代码语言"]');
+                            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'graphql');
+                            input.dispatchEvent(new Event('input', { bubbles: true }));
+                            return true;
+                            """)
+                        try await wait("Custom language is written back to its fence") {
+                            session.source.contains("```graphql")
+                        }
                         try await close(session)
                     } else if group == "mermaid" {
                         let source =

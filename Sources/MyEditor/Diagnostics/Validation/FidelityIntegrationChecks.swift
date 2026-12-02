@@ -177,6 +177,10 @@
             await application.save(noted, reason: .explicit)
             application.requestClose(noted)
             try await wait("Footnote document closes") { noted.isClosed }
+            checks += try await EditingNavigationChecks.run(
+                application: application, directory: directory)
+            checks += try await ReadingIntegrationChecks.run(
+                application: application, directory: directory)
             return checks
         }
     }

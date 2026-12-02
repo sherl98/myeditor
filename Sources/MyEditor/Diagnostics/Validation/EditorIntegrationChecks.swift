@@ -120,7 +120,7 @@
                     try check(
                         try String(contentsOf: url, encoding: .utf8) == original
                             && !session.hasUnsavedChanges, "Opening never rewrites Markdown")
-                    for width in [CGFloat(760), 1100, 860, 1280] {
+                    for width in [CGFloat(760), 1100, 860, 1280, 480] {
                         window.setFrame(
                             NSRect(
                                 origin: window.frame.origin,
@@ -135,36 +135,41 @@
                         (state["mountCount"] as? NSNumber)?.intValue == 1
                             && session.generation == 0,
                         "Resizing keeps one editor instance and does not mutate source")
-                    guard let toolbar = window.toolbar,
-                        let chapters = toolbar.items.first(where: {
-                            $0.itemIdentifier.rawValue == "reader.chapters"
-                        })?.menuFormRepresentation?.submenu,
-                        let controls = toolbar.items.first(where: {
-                            $0.itemIdentifier.rawValue == "reader.controls"
-                        })?.menuFormRepresentation?.submenu
-                    else { throw Failure(message: "Toolbar items provide overflow menus") }
-                    controller.menuNeedsUpdate(chapters)
-                    controller.menuNeedsUpdate(controls)
+                    guard
+                        let button = window.toolbar?.visibleItems?.first(where: {
+                            $0.itemIdentifier.rawValue == "reader.more"
+                        })?.view as? NSButton, let menu = button.menu
+                    else { throw Failure(message: "Compact toolbar has a More button") }
+                    controller.menuNeedsUpdate(menu)
+                    guard let chapters = menu.item(withTitle: "目录")?.submenu,
+                        let appearances = menu.item(withTitle: "外观")?.submenu
+                    else {
+                        throw Failure(message: "More contains the directory and appearance menus")
+                    }
                     try check(
                         chapters.items.count == session.outline.count,
-                        "Overflow directory contains every heading")
+                        "Compact directory contains every heading")
                     if session.outline.count > 1 {
                         chapters.performActionForItem(at: 1)
-                        try await wait("Overflow directory action navigates") {
+                        try await wait("Compact directory action navigates") {
                             session.activeHeadingID == session.outline[1].id
                         }
                     }
                     application.preferences.fontPercent = 110
-                    controls.performActionForItem(at: 1)
-                    try await wait("Overflow theme action completes") {
+                    let light = appearances.indexOfItem(withTitle: ReaderAppearance.light.title)
+                    try check(light >= 0, "Compact appearance menu offers light mode")
+                    appearances.performActionForItem(at: light)
+                    try await wait("Compact theme action completes") {
                         application.preferences.appearance == .light
                     }
                     try check(
                         application.preferences.fontPercent == 110
                             && application.preferences.appearance == .light,
-                        "Footer font preference and overflow theme action work")
-                    controls.performActionForItem(at: 4)
-                    try await wait("Overflow edit action enables editing") { session.isEditing }
+                        "Footer font preference and compact theme action work")
+                    let editAction = menu.indexOfItem(withTitle: "编辑")
+                    try check(editAction >= 0, "Compact menu offers editing")
+                    menu.performActionForItem(at: editAction)
+                    try await wait("Compact edit action enables editing") { session.isEditing }
                 } else {
                     session.beginEditing()
                 }

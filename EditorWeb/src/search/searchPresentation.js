@@ -4,6 +4,11 @@ let revealGeneration = 0
 export function cancelSourceReveal() {
   revealGeneration++
 }
+const observers = new Set()
+export function subscribeSourceMatches(listener) {
+  observers.add(listener)
+  return () => observers.delete(listener)
+}
 export let sourceMatches = new Map()
 export let activeSourceMatch = null
 
@@ -29,6 +34,7 @@ export function registerSourceRevealer(key, reveal) {
 export function showSourceMatches(matches, active) {
   sourceMatches = matches
   activeSourceMatch = active
+  observers.forEach((listener) => listener())
   for (const [key, adapter] of sourceViews)
     adapter.highlight(matches.get(key) || [], active?.key === key ? active : null)
   if (active) revealers.get(active.key)?.()

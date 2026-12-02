@@ -14,7 +14,6 @@ public final class DocumentSession: Identifiable {
     public private(set) var savedSnapshot: FileSnapshot {
         didSet {
             savedEditorSource = ManuscriptCodec.editorSource(savedSnapshot.source)
-            savedFormat = ManuscriptCodec.SourceFormat(savedSnapshot.source)
         }
     }
     /// The full draft changes with every edit; views observe only `hasDraft`.
@@ -29,6 +28,17 @@ public final class DocumentSession: Identifiable {
     @ObservationIgnored private var savedFormat: ManuscriptCodec.SourceFormat
     /// Only external reloads replace the editor document; saving never does.
     public private(set) var documentRevision: UInt64 = 0
+    public var canNavigateBack = false
+    public var canNavigateForward = false
+    @ObservationIgnored public var pendingFragment: String?
+    @ObservationIgnored private var sourceControlsFinalNewline = false
+    @ObservationIgnored private var currentLineEndings: String?
+    @ObservationIgnored private var confirmedLineEndings: String?
+
+    public var editorLineEndings: String? {
+        guard savedFormat.hasMixedEndings else { return nil }
+        return currentLineEndings ?? ManuscriptCodec.lineEndings(in: serializedSource())
+    }
     public var showsSource = false
     public private(set) var isEditing = false
     public private(set) var isSaving = false
@@ -144,6 +154,7 @@ public final class DocumentSession: Identifiable {
     public func editorDidTerminate() {
         guard !isClosed, !editorRecoveryRequired else { return }
         recoverySource = isComposing ? confirmedEditorSource : source
+        if isComposing { currentLineEndings = confirmedLineEndings }
         editorRecoveryRequired = true
         editorReady = false
         editorHasPendingChanges = false
@@ -160,7 +171,7 @@ public final class DocumentSession: Identifiable {
     public func prepareEditorRecovery() {
         guard editorRecoveryRequired, let recoverySource else { return }
         draftSource =
-            ManuscriptCodec.sameText(recoverySource, savedEditorSource) ? nil : recoverySource
+            matchesSaved(recoverySource, endings: currentLineEndings) ? nil : recoverySource
         confirmedEditorSource = recoverySource
         self.recoverySource = nil
         editorRecoveryRequired = false
@@ -179,7 +190,9 @@ public final class DocumentSession: Identifiable {
         else { throw ManuscriptError.invalidName }
         return try await files.writeCopy(
             destination,
-            source: ManuscriptCodec.encodedSource(recoverySource, format: savedFormat))
+            source: ManuscriptCodec.encodedSource(
+                recoverySource, format: savedFormat,
+                preserveFinalNewline: !sourceControlsFinalNewline, lineEndings: currentLineEndings))
     }
 
     public func setEditorReady(_ ready: Bool) { editorReady = ready }
@@ -227,7 +240,10 @@ public final class DocumentSession: Identifiable {
     public func setClosing(_ closing: Bool) { if !isClosed { isClosing = closing } }
 
     /// Revision and sequence reject delayed messages from an earlier editor load.
-    public func receiveEditorSource(_ incoming: String, sequence: UInt64, revision: UInt64) {
+    public func receiveEditorSource(
+        _ incoming: String, sequence: UInt64, revision: UInt64,
+        sourceEdited: Bool = false, lineEndings: String? = nil
+    ) {
         guard !isClosed, !editorRecoveryRequired, revision == documentRevision,
             sequence >= lastEditorSequence
         else {
@@ -240,15 +256,28 @@ public final class DocumentSession: Identifiable {
         // WebKit hands over a bridged string; compare and store native UTF-8.
         var text = incoming
         text.makeContiguousUTF8()
-        if !isComposing { confirmedEditorSource = text }
+        let endings = savedFormat.hasMixedEndings ? lineEndings : nil
+        if !isComposing {
+            confirmedEditorSource = text
+            confirmedLineEndings = endings
+        }
         lastEditorSequence = sequence
+        if sourceEdited { sourceControlsFinalNewline = true }
         setPendingEditorChanges(false)
-        guard !ManuscriptCodec.sameText(source, text) else { return }
+        guard !ManuscriptCodec.sameText(source, text) || currentLineEndings != endings else {
+            return
+        }
+        currentLineEndings = endings
         if !editorHasChangedDocument { editorHasChangedDocument = true }
         generation += 1
-        draftSource = !isSaving && ManuscriptCodec.sameText(text, savedEditorSource) ? nil : text
+        draftSource = !isSaving && matchesSaved(text, endings: endings) ? nil : text
         if !fileUnavailable && !hasConflict && issue != nil { issue = nil }
         scheduleAutoSave()
+    }
+    private func matchesSaved(_ text: String, endings: String?) -> Bool {
+        guard ManuscriptCodec.sameText(text, savedEditorSource) else { return false }
+        guard let endings else { return true }
+        return endings == ManuscriptCodec.lineEndings(in: savedSnapshot.source)
     }
     public func confirmEditorSequence(_ sequence: UInt64, revision: UInt64) {
         guard !isClosed, !editorRecoveryRequired, !isComposing,
@@ -260,7 +289,10 @@ public final class DocumentSession: Identifiable {
     public func setComposing(_ composing: Bool) {
         guard !isClosed else { return }
         isComposing = composing
-        if !composing { confirmedEditorSource = source }
+        if !composing {
+            confirmedEditorSource = source
+            confirmedLineEndings = currentLineEndings
+        }
         if composing {
             autoSaveTask?.cancel()
             autoSaveTask = nil
@@ -285,20 +317,26 @@ public final class DocumentSession: Identifiable {
     public func serializedSource() -> String {
         if isUntitled { return source }
         guard let draftSource else { return savedSnapshot.source }
-        return ManuscriptCodec.encodedSource(draftSource, format: savedFormat)
+        return ManuscriptCodec.encodedSource(
+            draftSource, format: savedFormat, preserveFinalNewline: !sourceControlsFinalNewline,
+            lineEndings: currentLineEndings)
     }
 
     @discardableResult public func save(_ reason: SaveReason) async -> Bool {
         // A successful no-op must never stand in for an untitled document's first save.
         guard !isUntitled else { return false }
+        // Presenting a close sheet can blur the editor while the user is deciding.
+        if isClosing && (reason == .focusLoss || reason == .idle) { return false }
         if let renameTask {
             do { try await renameTask.value } catch { return false }
         }
         autoSaveTask?.cancel()
         autoSaveTask = nil
-        guard !isClosed, !editorRecoveryRequired, !isComposing, !hasConflict,
-            !editorHasPendingChanges
+        if reason == .close, let saveTask { _ = await saveTask.value }
+        guard !isClosed, !editorRecoveryRequired, !isComposing, !editorHasPendingChanges
         else { return false }
+        if reason == .close && !hasDraft { return true }
+        guard !hasConflict else { return false }
         if let saveTask { return await saveTask.value }
         let task = Task { @MainActor [weak self] () -> Bool in
             guard let self else { return false }
@@ -509,12 +547,16 @@ public final class DocumentSession: Identifiable {
     private func acceptExternal(_ snapshot: FileSnapshot) {
         autoSaveTask?.cancel()
         savedSnapshot = snapshot
+        savedFormat = ManuscriptCodec.SourceFormat(snapshot.source)
         confirmedEditorSource = savedEditorSource
         draftSource = nil
         editorHasPendingChanges = false
         generation += 1
         documentRevision += 1
         lastEditorSequence = 0
+        sourceControlsFinalNewline = false
+        currentLineEndings = nil
+        confirmedLineEndings = nil
         editorHasChangedDocument = false
         editorCanUndo = false
         editorCanRedo = false
@@ -558,6 +600,7 @@ public final class DocumentSession: Identifiable {
                 adoptedAccess = true
             }
             savedSnapshot = snapshot
+            savedFormat = ManuscriptCodec.SourceFormat(snapshot.source)
             if generation == capturedGeneration { draftSource = nil }
             successfulSaveCount += 1
             issue = nil

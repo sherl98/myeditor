@@ -17,14 +17,17 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     private static let searchItem = NSToolbarItem.Identifier("reader.search")
     private static let chapterItem = NSToolbarItem.Identifier("reader.chapters")
     private static let controlsItem = NSToolbarItem.Identifier("reader.controls")
-    private let chapterOverflowMenu = NSMenu(title: "目录")
-    private let controlsOverflowMenu = NSMenu(title: "阅读设置与编辑")
+    private static let moreItem = NSToolbarItem.Identifier("reader.more")
+    private static let compactThreshold: CGFloat = 600
+    private var isCompact: Bool
+    private var searchWidth: NSLayoutConstraint?
     private let titlePresentation = DocumentTitlePresentation()
 
     init(session: DocumentSession, application: ApplicationController) {
         self.session = session
         self.application = application
         let size = application.preferences.windowSize
+        isCompact = size.width < Self.compactThreshold
         let window = DocumentWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered,
@@ -44,8 +47,6 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         window.minSize = ReaderPreferences.minimumWindowSize
         window.center()
         super.init(window: window)
-        chapterOverflowMenu.identifier = NSUserInterfaceItemIdentifier("reader.chapters.menu")
-        controlsOverflowMenu.identifier = NSUserInterfaceItemIdentifier("reader.controls.menu")
         window.delegate = self
         window.openDocument = { [weak application] in application?.openPicker() }
         let tabActions = NSHostingView(
@@ -70,8 +71,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
         window.toolbarStyle = .unified
         window.setFrame(NSRect(origin: window.frame.origin, size: size), display: false)
         window.minSize = ReaderPreferences.minimumWindowSize
-        chapterOverflowMenu.delegate = self
-        controlsOverflowMenu.delegate = self
+        updateToolbarLayout()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     private static func tabTitle(_ title: String) -> NSAttributedString {
@@ -120,6 +120,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
     func windowDidEndLiveResize(_ notification: Notification) { rememberSize() }
     func windowDidResize(_ notification: Notification) {
+        updateToolbarLayout()
         if window?.inLiveResize == false { rememberSize() }
     }
     private func rememberSize() {
@@ -127,11 +128,40 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             application.preferences.rememberWindowSize(size)
         }
     }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.searchItem, .space, Self.chapterItem, .space, Self.controlsItem]
+    // Keep the search field alive across breakpoints so resizing preserves typing and focus.
+    private func updateToolbarLayout() {
+        guard let window, let toolbar = window.toolbar else { return }
+        let compact = window.frame.width < Self.compactThreshold
+        if compact != isCompact {
+            isCompact = compact
+            for index in toolbar.items.indices.reversed() where index > 1 {
+                toolbar.removeItem(at: index)
+            }
+            for identifier in trailingToolbarItems {
+                toolbar.insertItem(withItemIdentifier: identifier, at: toolbar.items.count)
+            }
+        }
+        searchWidth?.constant = preferredSearchWidth(window.frame.width)
     }
+
+    private func preferredSearchWidth(_ width: CGFloat) -> CGFloat {
+        // Reserve the window controls and native item margins before assigning flexible space.
+        min(320, max(190, width - (isCompact ? 216 : 360)))
+    }
+
+    private var trailingToolbarItems: [NSToolbarItem.Identifier] {
+        isCompact ? [Self.moreItem] : [Self.chapterItem, .space, Self.controlsItem]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [
+            Self.searchItem, .flexibleSpace, Self.chapterItem, .space, Self.controlsItem,
+            Self.moreItem,
+        ]
+    }
+
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarAllowedItemIdentifiers(toolbar)
+        [Self.searchItem, .flexibleSpace] + trailingToolbarItems
     }
     func toolbar(
         _ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
@@ -144,10 +174,10 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
                 rootView: DocumentSearchView(
                     session: session, application: application,
                     state: application.searching.state(for: session)))
-            // The search field takes all the width the other items leave.
-            host.setContentHuggingPriority(.init(1), for: .horizontal)
-            host.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-            host.widthAnchor.constraint(greaterThanOrEqualToConstant: 190).isActive = true
+            let width = host.widthAnchor.constraint(
+                equalToConstant: preferredSearchWidth(window?.frame.width ?? 640))
+            width.isActive = true
+            searchWidth = width
             item.view = host
             // Keep the search field and its actions inside one native toolbar container.
             item.isBordered = true
@@ -158,12 +188,6 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             item.view = NSHostingView(
                 rootView: ChapterMenu(session: session, application: application).frame(
                     width: 48, height: 32))
-            // The chapter rail is always beside the text; this menu yields first.
-            item.visibilityPriority = .low
-            let representation = NSMenuItem(title: "目录", action: nil, keyEquivalent: "")
-            menuNeedsUpdate(chapterOverflowMenu)
-            representation.submenu = chapterOverflowMenu
-            item.menuFormRepresentation = representation
         } else if identifier == Self.controlsItem {
             item.label = "阅读设置与编辑"
             let host = NSHostingView(
@@ -172,62 +196,69 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate, NSTool
             host.setContentHuggingPriority(.required, for: .horizontal)
             host.setContentCompressionResistancePriority(.required, for: .horizontal)
             item.view = host
-            // Editing is the main action; it stays visible in narrow windows.
+        } else if identifier == Self.moreItem {
+            let button = NSButton(
+                image: NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "更多")!,
+                target: self, action: #selector(showMoreMenu(_:)))
+            button.bezelStyle = .circular
+            button.imagePosition = .imageOnly
+            button.setAccessibilityLabel("更多")
+            button.toolTip = "更多"
+            button.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            let menu = NSMenu(title: "更多")
+            menu.delegate = self
+            button.menu = menu
+            item.view = button
+            item.label = "更多"
             item.visibilityPriority = .user
-            let representation = NSMenuItem(title: "阅读设置与编辑", action: nil, keyEquivalent: "")
-            menuNeedsUpdate(controlsOverflowMenu)
-            representation.submenu = controlsOverflowMenu
-            item.menuFormRepresentation = representation
         } else {
             return nil
         }
         return item
     }
+    @objc private func showMoreMenu(_ sender: NSButton) {
+        sender.menu?.popUp(
+            positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 3), in: sender)
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
-        // NSToolbar copies its menu representation for the overflow pop-up.
-        let chapters =
-            menu.identifier == chapterOverflowMenu.identifier
-            || menu.title == chapterOverflowMenu.title
-        let controls =
-            menu.identifier == controlsOverflowMenu.identifier
-            || menu.title == controlsOverflowMenu.title
-        guard chapters || controls else { return }
         menu.removeAllItems()
         menu.autoenablesItems = false
-        if chapters {
-            if session.outline.isEmpty {
-                let empty = NSMenuItem(title: "文档没有标题", action: nil, keyEquivalent: "")
-                empty.isEnabled = false
-                menu.addItem(empty)
-            }
-            for heading in session.outline {
-                let item = NSMenuItem(
-                    title: heading.title, action: #selector(navigateFromMenu(_:)), keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = heading.id
-                item.indentationLevel = max(0, heading.level - 1)
-                item.state = heading.id == session.activeHeadingID ? .on : .off
-                item.isEnabled = session.editorReady && !session.isClosing
-                menu.addItem(item)
-            }
-        } else if controls {
-            for theme in ReaderAppearance.allCases {
-                let item = NSMenuItem(
-                    title: theme.title, action: #selector(changeTheme(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = theme.rawValue
-                item.state = theme == application.preferences.appearance ? .on : .off
-                menu.addItem(item)
-            }
-            menu.addItem(.separator())
-            let edit = NSMenuItem(
-                title: session.isEditing ? "完成" : "编辑",
-                action: #selector(toggleEditingFromMenu(_:)), keyEquivalent: "")
-            edit.target = self
-            edit.isEnabled = session.editorReady && !session.isClosing
-            menu.addItem(edit)
+        let chapters = NSMenu(title: "目录")
+        chapters.autoenablesItems = false
+        let directory = menu.addItem(withTitle: "目录", action: nil, keyEquivalent: "")
+        directory.submenu = chapters
+        if session.outline.isEmpty {
+            chapters.addItem(withTitle: "文档没有标题", action: nil, keyEquivalent: "").isEnabled = false
         }
+        for heading in session.outline {
+            let item = chapters.addItem(
+                withTitle: heading.title, action: #selector(navigateFromMenu(_:)), keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = heading.id
+            item.indentationLevel = max(0, heading.level - 1)
+            item.state = heading.id == session.activeHeadingID ? .on : .off
+            item.isEnabled = session.editorReady && !session.isClosing
+        }
+        menu.addItem(.separator())
+        let appearance = NSMenu(title: "外观")
+        appearance.autoenablesItems = false
+        menu.addItem(withTitle: "外观", action: nil, keyEquivalent: "").submenu = appearance
+        for theme in ReaderAppearance.allCases {
+            let item = appearance.addItem(
+                withTitle: theme.title, action: #selector(changeTheme(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = theme.rawValue
+            item.state = theme == application.preferences.appearance ? .on : .off
+        }
+        menu.addItem(.separator())
+        let edit = menu.addItem(
+            withTitle: session.isEditing ? "完成" : "编辑",
+            action: #selector(toggleEditingFromMenu(_:)), keyEquivalent: "")
+        edit.target = self
+        edit.isEnabled = session.editorReady && !session.isClosing
     }
     @objc private func navigateFromMenu(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? String { application.navigate(session, to: id) }

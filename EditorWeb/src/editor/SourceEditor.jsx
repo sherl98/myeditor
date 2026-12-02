@@ -1,3 +1,4 @@
+import { transactionEndings } from './sourceHistory.js'
 import React, { useEffect, useLayoutEffect, useRef } from 'react'
 import { Compartment, EditorState, StateEffect, StateField, Transaction } from '@codemirror/state'
 import {
@@ -6,87 +7,11 @@ import {
   keymap,
   highlightSpecialChars,
   drawSelection,
-  lineNumbers,
-  highlightWhitespace,
-  ViewPlugin,
-  WidgetType,
 } from '@codemirror/view'
 import { defaultKeymap, indentWithTab } from '@codemirror/commands'
-import { markdownLanguage } from '@codemirror/lang-markdown'
-import { Language, HighlightStyle, syntaxHighlighting } from '@codemirror/language'
-import { tags, styleTags } from '@lezer/highlight'
 import { registerSourceView } from '../search/searchPresentation.js'
 import { runtime } from '../bridge/engineBridge.js'
-
-class LineEnding extends WidgetType {
-  eq() {
-    return true
-  }
-  toDOM() {
-    const marker = document.createElement('span')
-    marker.className = 'source-line-ending'
-    marker.textContent = '¬'
-    marker.setAttribute('aria-hidden', 'true')
-    return marker
-  }
-}
-const lineEnding = new LineEnding()
-function visibleLineEndings(view) {
-  const marks = []
-  const { doc } = view.state
-  let line = doc.lineAt(view.viewport.from)
-  while (line.to <= view.viewport.to) {
-    if (line.to < doc.length)
-      marks.push(Decoration.widget({ widget: lineEnding, side: 1 }).range(line.to))
-    if (line.number === doc.lines) break
-    line = doc.line(line.number + 1)
-  }
-  return Decoration.set(marks)
-}
-const lineEndings = ViewPlugin.fromClass(
-  class {
-    constructor(view) {
-      this.decorations = visibleLineEndings(view)
-    }
-    update(update) {
-      if (update.docChanged || update.viewportChanged)
-        this.decorations = visibleLineEndings(update.view)
-    }
-  },
-  { decorations: (plugin) => plugin.decorations },
-)
-
-const markdownSourceExtensions = [
-  lineEndings,
-  lineNumbers(),
-  highlightWhitespace(),
-  new Language(
-    markdownLanguage.data,
-    markdownLanguage.parser.configure({
-      props: [
-        styleTags({
-          HeaderMark: tags.heading,
-          QuoteMark: tags.quote,
-          ListMark: tags.list,
-        }),
-      ],
-    }),
-    [],
-    'markdown',
-  ),
-  syntaxHighlighting(
-    HighlightStyle.define([
-      { tag: tags.heading, class: 'md-source-heading' },
-      { tag: tags.strong, class: 'md-source-strong' },
-      { tag: tags.emphasis, class: 'md-source-emphasis' },
-      { tag: tags.strikethrough, class: 'md-source-strike' },
-      { tag: [tags.quote, tags.link, tags.url], class: 'md-source-link' },
-      { tag: tags.list, class: 'md-source-list' },
-      { tag: tags.monospace, class: 'md-source-code' },
-      { tag: [tags.processingInstruction, tags.meta], class: 'md-source-marker' },
-    ]),
-  ),
-]
+import { codeLanguage } from './codeLanguage.js'
 
 const searchEffect = StateEffect.define()
 const searchMarks = StateField.define({
@@ -123,12 +48,14 @@ export function SourceEditor({
   label = '代码内容',
   inline = false,
   fullDocument = false,
+  language = '',
 }) {
   const element = useRef(null)
   const view = useRef(null)
   const onChangeRef = useRef(onChange)
   const syncing = useRef(false)
   const editable = useRef(new Compartment())
+  const syntax = useRef(new Compartment())
   onChangeRef.current = onChange
   useLayoutEffect(() => {
     const instance = new EditorView({
@@ -146,11 +73,22 @@ export function SourceEditor({
           drawSelection(),
           EditorView.lineWrapping,
           searchMarks,
-          ...(fullDocument ? markdownSourceExtensions : []),
+          syntax.current.of([]),
           EditorView.updateListener.of((update) => {
             if (update.docChanged && !syncing.current) {
               runtime.historyTarget = runtime.editor
-              onChangeRef.current(update.state.doc.toString())
+              const text = update.state.doc.toString()
+              if (fullDocument) {
+                const replacement = update.transactions.some((tr) =>
+                  tr.isUserEvent('input.replace'),
+                )
+                onChangeRef.current(
+                  text,
+                  true,
+                  replacement,
+                  transactionEndings(runtime.lineEndings, update),
+                )
+              } else onChangeRef.current(text)
             }
           }),
           EditorView.domEventHandlers({
@@ -175,6 +113,25 @@ export function SourceEditor({
         )
         instance.dispatch({ effects: searchEffect.of({ ranges: valid, active }) })
       },
+      replace(expected, matches, insert) {
+        if (instance.state.readOnly || instance.state.doc.toString() !== expected) return false
+        instance.dispatch({
+          changes: matches.map(({ from, to }) => ({ from, to, insert })),
+          annotations: Transaction.userEvent.of('input.replace'),
+        })
+        return true
+      },
+      topOffset() {
+        return instance.lineBlockAtHeight(Math.max(0, 100 - instance.documentTop)).from
+      },
+      focusAtViewport() {
+        const position = instance.lineBlockAtHeight(Math.max(0, 80 - instance.documentTop)).from
+        instance.dispatch({
+          selection: { anchor: position },
+          annotations: Transaction.addToHistory.of(false),
+        })
+        instance.contentDOM.focus({ preventScroll: true })
+      },
       navigate(offset) {
         const anchor = Math.max(0, Math.min(offset, instance.state.doc.length))
         instance.dispatch({
@@ -196,6 +153,25 @@ export function SourceEditor({
       view.current = null
     }
   }, [nodeKey, fullDocument])
+  useEffect(() => {
+    const instance = view.current
+    if (!instance) return
+    let current = true
+    instance.dispatch({ effects: syntax.current.reconfigure([]) })
+    const loading = fullDocument
+      ? import('./markdownSyntax.js').then((module) => module.markdownSourceExtensions)
+      : codeLanguage(language)
+    loading
+      ?.then((extension) => {
+        if (current) instance.dispatch({ effects: syntax.current.reconfigure(extension) })
+      })
+      .catch(() => {
+        /* Keep the original code readable when a bundled grammar fails. */
+      })
+    return () => {
+      current = false
+    }
+  }, [language, nodeKey, fullDocument])
   useLayoutEffect(() => {
     const instance = view.current
     if (!instance || instance.state.doc.toString() === value) return

@@ -3,6 +3,23 @@ import ManuscriptCore
 
 extension Checks {
     func fileFidelity() async throws {
+        let mixed = "\u{FEFF}一\r\n二\n三\r\n四\n"
+        let mixedSession = try await session("mixed-line-endings", source: mixed)
+        mixedSession.receiveEditorSource(
+            "一\n二改\n三\n四", sequence: 1, revision: mixedSession.documentRevision, sourceEdited: true)
+        try expect(await mixedSession.save(.explicit), "Source edits save mixed line endings")
+        try expect(
+            try Data(contentsOf: mixedSession.url!) == Data("\u{FEFF}一\r\n二改\n三\r\n四".utf8),
+            "Source editing preserves each untouched line ending and permits explicit EOF deletion")
+        mixedSession.receiveEditorSource(
+            ManuscriptCodec.editorSource(mixed), sequence: 2,
+            revision: mixedSession.documentRevision, sourceEdited: true)
+        try expect(
+            await mixedSession.save(.undoRedo), "Undo after save restores mixed line endings")
+        try expect(
+            try Data(contentsOf: mixedSession.url!) == Data(mixed.utf8),
+            "Undo restores the exact original mixed bytes and BOM")
+        mixedSession.close()
         let spaced = try await session("trailing-lines", source: "# 标题\n\n正文。\n\n\n")
         defer { spaced.close() }
         replace(spaced, with: "# 标题\n\n正文改。\n\n\n")
@@ -98,6 +115,10 @@ extension Checks {
         let reloads = s.externalReloadCount
         try FileManager.default.removeItem(at: url)
         try await waitUntil("Missing file is reported") { s.issue != nil }
+        s.notePendingEditorChanges()
+        try expect(!(await s.save(.close)), "Closing a missing file waits for pending editor input")
+        s.confirmEditorSequence(0, revision: s.documentRevision)
+        try expect(await s.save(.close), "A missing file with no local edits can close")
         try bytes.write(to: url)
         try await waitUntil("Restored identical file clears the notice") { s.issue == nil }
         try expect(
